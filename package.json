@@ -32,7 +32,8 @@
     "lib",
     "locale/*.json",
     "native",
-    "README.md"
+    "README.md",
+    "README.en.md"
   ],
   "dsh": {
     "bundle": {

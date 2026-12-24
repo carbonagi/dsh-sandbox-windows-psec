@@ -1,54 +1,58 @@
 # dsh-sandbox-windows-psec
 
-Windows 11 native **Process Security Environment (PSEC)** sandbox provider plugin for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness).
+**简体中文** | [English](./README.en.md)
 
-Seamlessly replaces `@deepseek-ai/dsh-sandbox-local` via `dsh.bundle` (`cordis.patch.yml`) without modifying any `dsh` source code. Disabling or removing this plugin automatically restores the built-in sandbox provider.
+面向 [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) 的 Windows 11 原生 **Process Security Environment（PSEC）** 沙箱插件。
 
-## Features
+通过 `dsh.bundle`（`cordis.patch.yml`）无缝替换官方沙箱插件 `@deepseek-ai/dsh-sandbox-local`，全程无需修改任何 `dsh` 源码。禁用或卸载本插件后，官方内置沙箱自动恢复。
 
-- **Windows 11 Native PSEC (`processmodel.dll`)**: Uses `CreateProcessSecurityEnvironment` + `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT` for kernel-level filesystem isolation with **zero NTFS DACL mutations**.
-- **Full Enforcement (`enforcement: 'full'`)**: Blocks unauthorized writes, reparse-point/junction escapes, and cross-boundary moves/deletes at the kernel level, and supports `additionalWritableRoots`.
-- **Strict Read Isolation by Default (`readIsolation: 'strict'`)**: Only grants read-only access to Windows system directories, `argv[0]` & `PATH` toolchain directories (with symlink/junction target resolution), `workspaceRoot`, and user-configured `extraReadOnlyPaths`. Blocks reads to sensitive user profile files (e.g., `.ssh`, credentials, sibling projects). Set `readIsolation: 'host-read'` if user profile reads are needed.
-- **Compatible Network & UI Defaults**: Defaults to `networkAccess: 'allow'` and unrestricted Win32k/UI (`disallowWin32kSystemCalls: false`, `uiRestrictions: 0`), matching official `dsh` sandbox behavior while exposing config options to tighten either.
-- **FD 7 Control Pipe Forwarding**: Supports `DSH_SUBPROCESS_CONTROL=pipe` via MSVC CRT `STARTUPINFOW.cbReserved2 / lpReserved2` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+## 核心特性
 
-## Requirements
+- **Windows 11 原生 PSEC（`processmodel.dll`）**：基于 `CreateProcessSecurityEnvironment` 与 `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT` 实现内核级文件系统隔离，**全程不修改任何 NTFS DACL**，不做旧版受限令牌/ACL 回退。
+- **完整隔离级别（`enforcement: 'full'`）**：在内核层拦截未授权写入、重解析点/联接点（Junction）逃逸及跨边界移动/删除，完整支持 `additionalWritableRoots`。
+- **默认严格读取隔离（`readIsolation: 'strict'`）**：默认仅向只读白名单授予系统目录（`%SystemRoot%`、`%ProgramFiles%`、`%ProgramFiles(x86)%`、`%ProgramData%`）、`argv[0]` 与 `PATH` 工具链目录（自动解析符号链接/联接点真实目标）、`workspaceRoot` 及用户显式配置的 `extraReadOnlyPaths`，拦截对 `%USERPROFILE%` 下敏感文件（如 `.ssh`、凭据、其他项目）的读取。如需开放用户目录只读，可切换为 `readIsolation: 'host-read'`。
+- **与 `dsh` 一致的网络与 GUI 默认策略**：默认 `networkAccess: 'allow'` 且不限制 Win32k/UI（`disallowWin32kSystemCalls: false`、`uiRestrictions: 0`），与 `dsh` 官方沙箱行为保持一致，同时保留配置项按需收紧（例如断网 `networkAccess: 'deny'`）。
+- **FD 7 控制管道透传**：完整支持 `DSH_SUBPROCESS_CONTROL=pipe`，可在 PSEC 隔离环境下双向透传控制管道并保持子进程退出后的干净 EOF。
 
-- Windows 11 (with `processmodel.dll` PSEC support)
+## 环境要求
+
+- Windows 11（需系统内置支持 PSEC 的 `processmodel.dll`）
 - Node.js >= 22.0.0
 - DeepSeek Harness (`dsh`) >= `0.4.0-alpha.1`
-- Building from source: Visual Studio Build Tools (MSVC C++23), CMake >= 3.20
+- 从源码编译：Visual Studio Build Tools（支持 MSVC C++23）、CMake >= 3.20
 
-## Installation in DeepSeek Harness
+## 在 DeepSeek Harness 中安装
+
+将本插件添加到目标 `dsh` profile：
 
 ```powershell
-dsh plugin --profile <profile-name> add <path-to-dsh-sandbox-windows-psec>
+dsh plugin --profile <profile-name> add <dsh-sandbox-windows-psec 路径>
 ```
 
-Inspect active composition:
+检查当前 profile 生效配置（应可见 `id: sandbox` 为 `disabled: true`，且 `id: sandbox-windows-psec` 已启用）：
 
 ```powershell
 dsh --profile <profile-name> --dump-config
 ```
 
-Remove the plugin to restore `@deepseek-ai/dsh-sandbox-local`:
+卸载插件并自动恢复官方 `@deepseek-ai/dsh-sandbox-local`：
 
 ```powershell
 dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
 ```
 
-## Configuration
+## 配置项
 
-| Option | Type | Default | Description |
+| 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` restricts reads to system/toolchain/workspace paths; `'host-read'` also grants read-only access to `%USERPROFILE%`. |
-| `networkAccess` | `'allow' \| 'deny'` | `'allow'` | Controls PSEC network egress and capabilities. |
-| `extraReadOnlyPaths` | `string[]` | `[]` | Additional host directories granted read-only access. |
-| `deniedPaths` | `string[]` | `[]` | Paths explicitly denied read and write access (`fs_deny`). |
-| `uiRestrictions` | `number` | `0` | Optional `JOB_OBJECT_UILIMIT_*` bitmask passed to PSEC `ui_restrictions`. |
-| `disallowWin32kSystemCalls` | `boolean` | `false` | Optional PSEC `disallow_win32k_system_calls` flag. |
+| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` 仅允许读取系统、工具链与工作区目录；`'host-read'` 额外授予 `%USERPROFILE%` 只读权限。 |
+| `networkAccess` | `'allow' \| 'deny'` | `'allow'` | 控制 PSEC 网络出站策略与网络能力。 |
+| `extraReadOnlyPaths` | `string[]` | `[]` | 额外授予只读权限的宿主机路径列表。 |
+| `deniedPaths` | `string[]` | `[]` | 显式禁止读写访问的路径列表（映射到 PSEC `fs_deny`）。 |
+| `uiRestrictions` | `number` | `0` | 可选的 `JOB_OBJECT_UILIMIT_*` 位掩码（映射到 PSEC `ui_restrictions`）。 |
+| `disallowWin32kSystemCalls` | `boolean` | `false` | 可选的 PSEC `disallow_win32k_system_calls` 开关。 |
 
-## Development
+## 开发与测试
 
 ```powershell
 pnpm install
