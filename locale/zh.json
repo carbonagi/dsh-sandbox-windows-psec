@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Windows PSEC 沙箱",
+    "description": "面向 DeepSeek Harness 的 Windows 11 原生进程安全环境（PSEC）沙箱插件，提供内核级文件隔离且不修改任何 NTFS DACL。"
+  }
+}

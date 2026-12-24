@@ -1,0 +1,7 @@
+- id: sandbox
+  name: '@deepseek-ai/dsh-sandbox-local'
+  disabled: true
+
+- insert:
+    - id: sandbox-windows-psec
+      name: 'dsh-sandbox-windows-psec'

@@ -1,0 +1,79 @@
+{
+  "name": "dsh-sandbox-windows-psec",
+  "version": "0.1.0",
+  "description": "Windows 11 native PSEC (Process Security Environment) sandbox provider plugin for DeepSeek Harness (dsh)",
+  "license": "MIT",
+  "type": "module",
+  "os": [
+    "win32"
+  ],
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.4.0-alpha.1"
+  },
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./runner": {
+      "types": "./lib/runner.d.ts",
+      "default": "./lib/runner.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "build/Release/psec_native.node",
+    "cordis.patch.yml",
+    "lib",
+    "locale/*.json",
+    "native",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml",
+      "platforms": [
+        "win32"
+      ]
+    }
+  },
+  "scripts": {
+    "build:native": "cmake-js compile -d native -O build",
+    "build:ts": "tsc -p tsconfig.json",
+    "build": "pnpm run build:native && pnpm run build:ts",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "vitest run",
+    "install": "cmake-js compile -d native -O build"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.20.2-alpha.3",
+    "cmake-js": "^7.3.1",
+    "node-addon-api": "^8.3.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.2.0-0",
+    "@deepseek-ai/dsh-sandbox": ">=0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session": ">=0.4.0-alpha.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "4.2.2-alpha.3",
+    "@deepseek-ai/dsh-error": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-pwsh-sandbox": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-sandbox": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-sandbox-policy": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-session": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-alpha.1",
+    "@deepseek-ai/dsh-subprocess-local": "0.4.0-alpha.1",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.15.0",
+    "js-yaml": "^4.1.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

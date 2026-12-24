@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Windows PSEC Sandbox",
+    "description": "Windows 11 native Process Security Environment (PSEC) sandbox provider for DeepSeek Harness with kernel-level filesystem isolation and zero NTFS DACL mutations."
+  }
+}
