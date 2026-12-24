@@ -3,7 +3,11 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getNativeAddon } from './native.js'
-import { isTempRootInsideWorkspace } from './paths.js'
+import {
+  collectControlBootstrapReadOnlyPaths,
+  isTempRootInsideWorkspace,
+  normalizeWinPath,
+} from './paths.js'
 import { buildPsecSpecInput, decodeRunnerSpec, type RunnerSpec } from './policy.js'
 
 export const RUNNER_SIGNATURE = 'windows-psec-run'
@@ -138,25 +142,34 @@ async function run(): Promise<number> {
     }
 
     const hasControlPipe = process.env[SUBPROCESS_CONTROL_ENV] === 'pipe'
+    const defaultHostDirs = native.getDefaultHostDirs()
+    const runnerScript = normalizeWinPath(fileURLToPath(import.meta.url))
     const effectiveSpec: RunnerSpec = hasControlPipe
       ? {
           ...spec,
           extraReadOnlyPaths: [
             ...spec.extraReadOnlyPaths,
             dirname(process.execPath),
-            resolve(dirname(fileURLToPath(import.meta.url)), '..'),
+            resolve(dirname(runnerScript), '..'),
+            ...collectControlBootstrapReadOnlyPaths(args, defaultHostDirs),
           ],
         }
       : spec
 
-    const psecSpec = buildPsecSpecInput(effectiveSpec, command, effectiveTempDir, hostCaps)
+    const psecSpec = buildPsecSpecInput(
+      effectiveSpec,
+      command,
+      effectiveTempDir,
+      hostCaps,
+      undefined,
+      defaultHostDirs,
+    )
     const envOverrides: Record<string, string> = {}
     if (effectiveTempDir !== undefined) {
       envOverrides.TEMP = effectiveTempDir
       envOverrides.TMP = effectiveTempDir
     }
 
-    const runnerScript = fileURLToPath(import.meta.url)
     const spawnCommand = hasControlPipe ? process.execPath : command
     const spawnArgs = hasControlPipe
       ? [runnerScript, TRAMPOLINE_FLAG, '--', command, ...args]

@@ -59,6 +59,14 @@ describe('psec_native addon', () => {
     expect(caps.networkIngress).toBe((caps.supportFlags & 0x8) !== 0)
   })
 
+  it('resolves default host system and profile directories independent of stripped process env', () => {
+    const dirs = native.getDefaultHostDirs()
+    expect(dirs.SystemRoot).toBeTruthy()
+    expect(dirs.ProgramFiles).toBeTruthy()
+    expect(dirs.ProgramData).toBeTruthy()
+    expect(dirs.USERPROFILE).toBeTruthy()
+  })
+
   it('encodes PSEC v1.0 FlatBuffer with exact identifier, vtable slots, and fields', () => {
     const buf = native.buildPsecSpec({
       capabilities: ['internetClient', 'networkLoopback'],

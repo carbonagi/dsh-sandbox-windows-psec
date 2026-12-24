@@ -63,6 +63,7 @@ struct TrampolineOptions {
 };
 
 void IgnoreConsoleCtrlC();
+std::unordered_map<std::string, std::string> GetDefaultHostDirs();
 std::shared_ptr<PsecProcessSession> SpawnInSecurityEnvironment(const SpawnOptions& options);
 uint32_t RunFd7Trampoline(const TrampolineOptions& options);
 

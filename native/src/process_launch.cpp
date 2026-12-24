@@ -1,5 +1,7 @@
 #include "process_launch.hpp"
 
+#include <userenv.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +57,38 @@ std::wstring Utf8ToWide(std::string_view utf8) {
     throw std::runtime_error(FormatWin32("MultiByteToWideChar", GetLastError()));
   }
   return wide;
+}
+
+std::string WideToUtf8(std::wstring_view wide) {
+  if (wide.empty()) {
+    return {};
+  }
+  const int required = WideCharToMultiByte(
+      CP_UTF8,
+      WC_ERR_INVALID_CHARS,
+      wide.data(),
+      static_cast<int>(wide.size()),
+      nullptr,
+      0,
+      nullptr,
+      nullptr);
+  if (required <= 0) {
+    throw std::runtime_error(FormatWin32("WideCharToMultiByte(size)", GetLastError()));
+  }
+  std::string utf8(static_cast<size_t>(required), '\0');
+  const int written = WideCharToMultiByte(
+      CP_UTF8,
+      WC_ERR_INVALID_CHARS,
+      wide.data(),
+      static_cast<int>(wide.size()),
+      utf8.data(),
+      required,
+      nullptr,
+      nullptr);
+  if (written <= 0) {
+    throw std::runtime_error(FormatWin32("WideCharToMultiByte", GetLastError()));
+  }
+  return utf8;
 }
 
 std::wstring QuoteWindowsArg(std::wstring_view arg) {
@@ -115,13 +149,13 @@ bool EqualsIgnoreCase(std::wstring_view a, std::wstring_view b) {
              TRUE) == CSTR_EQUAL;
 }
 
-std::optional<std::wstring> ReadHostEnvVar(const wchar_t* name) {
-  const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
+std::optional<std::wstring> ReadWindowsDirectory() {
+  const UINT needed = GetWindowsDirectoryW(nullptr, 0);
   if (needed == 0) {
     return std::nullopt;
   }
   std::wstring value(needed, L'\0');
-  const DWORD copied = GetEnvironmentVariableW(name, value.data(), needed);
+  const UINT copied = GetWindowsDirectoryW(value.data(), needed);
   if (copied == 0 || copied >= needed) {
     return std::nullopt;
   }
@@ -129,24 +163,12 @@ std::optional<std::wstring> ReadHostEnvVar(const wchar_t* name) {
   return value;
 }
 
-std::vector<wchar_t> BuildEnvironmentBlock(
-    const std::unordered_map<std::string, std::string>& overrides) {
-  struct EnvBlockGuard {
-    LPWCH ptr = nullptr;
-    ~EnvBlockGuard() noexcept {
-      if (ptr != nullptr) {
-        FreeEnvironmentStringsW(ptr);
-      }
-    }
-  };
-
-  EnvBlockGuard raw{GetEnvironmentStringsW()};
-  if (raw.ptr == nullptr) {
-    throw std::runtime_error(FormatWin32("GetEnvironmentStringsW", GetLastError()));
-  }
-
+std::vector<std::pair<std::wstring, std::wstring>> ParseEnvironmentBlock(const wchar_t* raw_block) {
   std::vector<std::pair<std::wstring, std::wstring>> entries;
-  const wchar_t* cursor = raw.ptr;
+  if (raw_block == nullptr) {
+    return entries;
+  }
+  const wchar_t* cursor = raw_block;
   while (*cursor != L'\0') {
     const std::wstring_view entry(cursor);
     cursor += entry.size() + 1;
@@ -160,38 +182,52 @@ std::vector<wchar_t> BuildEnvironmentBlock(
         std::wstring(entry.substr(0, eq_pos)),
         std::wstring(entry.substr(eq_pos + 1)));
   }
+  return entries;
+}
 
-  auto upsert = [&entries](std::wstring key, std::wstring value) {
-    for (auto& existing : entries) {
-      if (EqualsIgnoreCase(existing.first, key)) {
-        existing.first = std::move(key);
-        existing.second = std::move(value);
-        return;
+std::vector<std::pair<std::wstring, std::wstring>> ReadDefaultUserEnvironment() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    return {};
+  }
+  struct TokenGuard {
+    HANDLE h = nullptr;
+    ~TokenGuard() noexcept {
+      if (h != nullptr) {
+        CloseHandle(h);
       }
     }
-    entries.emplace_back(std::move(key), std::move(value));
-  };
+  } token_guard{token};
 
-  for (const auto& [k, v] : overrides) {
-    upsert(Utf8ToWide(k), Utf8ToWide(v));
+  LPVOID raw_block = nullptr;
+  if (!CreateEnvironmentBlock(&raw_block, token, FALSE) || raw_block == nullptr) {
+    return {};
   }
-
-  // PSEC requires SYSTEMROOT and LOCALAPPDATA in the child environment block.
-  for (const wchar_t* required_name : {L"SYSTEMROOT", L"LOCALAPPDATA"}) {
-    const auto it = std::find_if(entries.begin(), entries.end(), [required_name](const auto& kv) {
-      return EqualsIgnoreCase(kv.first, required_name) && !kv.second.empty();
-    });
-    if (it == entries.end()) {
-      if (auto fallback = ReadHostEnvVar(required_name); fallback.has_value() && !fallback->empty()) {
-        upsert(required_name, std::move(*fallback));
-      } else {
-        throw std::runtime_error(std::format(
-            "PSEC requires non-empty environment variable '{}'",
-            required_name == std::wstring_view(L"SYSTEMROOT") ? "SYSTEMROOT" : "LOCALAPPDATA"));
+  struct DefaultEnvGuard {
+    LPVOID ptr = nullptr;
+    ~DefaultEnvGuard() noexcept {
+      if (ptr != nullptr) {
+        DestroyEnvironmentBlock(ptr);
       }
     }
-  }
+  } env_guard{raw_block};
 
+  return ParseEnvironmentBlock(static_cast<const wchar_t*>(raw_block));
+}
+
+std::optional<std::wstring> FindEnvValue(
+    const std::vector<std::pair<std::wstring, std::wstring>>& entries,
+    std::wstring_view name) {
+  for (const auto& [k, v] : entries) {
+    if (EqualsIgnoreCase(k, name) && !v.empty()) {
+      return v;
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<wchar_t> EncodeEnvironmentBlock(
+    std::vector<std::pair<std::wstring, std::wstring>> entries) {
   std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
     return CompareStringOrdinal(
                a.first.data(),
@@ -213,6 +249,101 @@ std::vector<wchar_t> BuildEnvironmentBlock(
     block.push_back(L'\0');
   }
   return block;
+}
+
+struct PreparedEnvironment {
+  std::vector<std::pair<std::wstring, std::wstring>> entries;
+  bool synthesized_localappdata = false;
+  bool synthesized_systemroot = false;
+};
+
+PreparedEnvironment PrepareEnvironmentEntries(
+    const std::unordered_map<std::string, std::string>& overrides) {
+  struct EnvBlockGuard {
+    LPWCH ptr = nullptr;
+    ~EnvBlockGuard() noexcept {
+      if (ptr != nullptr) {
+        FreeEnvironmentStringsW(ptr);
+      }
+    }
+  };
+
+  EnvBlockGuard raw{GetEnvironmentStringsW()};
+  if (raw.ptr == nullptr) {
+    throw std::runtime_error(FormatWin32("GetEnvironmentStringsW", GetLastError()));
+  }
+
+  PreparedEnvironment result{};
+  result.entries = ParseEnvironmentBlock(raw.ptr);
+
+  auto upsert = [&entries = result.entries](std::wstring key, std::wstring value) {
+    for (auto& existing : entries) {
+      if (EqualsIgnoreCase(existing.first, key)) {
+        existing.first = std::move(key);
+        existing.second = std::move(value);
+        return;
+      }
+    }
+    entries.emplace_back(std::move(key), std::move(value));
+  };
+
+  for (const auto& [k, v] : overrides) {
+    upsert(Utf8ToWide(k), Utf8ToWide(v));
+  }
+
+  // Windows CreateProcessW with PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT requires both
+  // SYSTEMROOT and LOCALAPPDATA to be present in the child environment block (otherwise
+  // CreateProcessW fails with ERROR_ENVVAR_NOT_FOUND / 203 before the child starts).
+  // Callers such as PTC intentionally strip LOCALAPPDATA (and other profile vars) before
+  // spawning the sandbox runner.
+  std::optional<std::vector<std::pair<std::wstring, std::wstring>>> default_env;
+  auto ensure_default_env = [&default_env]() -> const std::vector<std::pair<std::wstring, std::wstring>>& {
+    if (!default_env.has_value()) {
+      default_env = ReadDefaultUserEnvironment();
+    }
+    return *default_env;
+  };
+
+  const auto sysroot_it = std::find_if(
+      result.entries.begin(),
+      result.entries.end(),
+      [](const auto& kv) { return EqualsIgnoreCase(kv.first, L"SYSTEMROOT"); });
+  if (sysroot_it == result.entries.end() || sysroot_it->second.empty()) {
+    const bool was_absent = (sysroot_it == result.entries.end());
+    std::optional<std::wstring> fallback = ReadWindowsDirectory();
+    if (!fallback.has_value() || fallback->empty()) {
+      fallback = FindEnvValue(ensure_default_env(), L"SYSTEMROOT");
+    }
+    if (fallback.has_value() && !fallback->empty()) {
+      upsert(L"SYSTEMROOT", std::move(*fallback));
+      result.synthesized_systemroot = was_absent;
+    } else {
+      throw std::runtime_error("PSEC requires non-empty environment variable 'SYSTEMROOT'");
+    }
+  }
+
+  const auto localappdata_it = std::find_if(
+      result.entries.begin(),
+      result.entries.end(),
+      [](const auto& kv) { return EqualsIgnoreCase(kv.first, L"LOCALAPPDATA"); });
+  if (localappdata_it == result.entries.end() || localappdata_it->second.empty()) {
+    const bool was_absent = (localappdata_it == result.entries.end());
+    // Windows PSEC uses LOCALAPPDATA to derive the container's AppContainer storage and
+    // TEMP/TMP paths (%LOCALAPPDATA%\Packages\sandbox.{guid}\AC\Temp). Supplying an empty
+    // value produces broken drive-relative TEMP/TMP paths, so resolve the default user's
+    // LOCALAPPDATA via CreateEnvironmentBlock when callers (such as PTC) strip it.
+    std::optional<std::wstring> fallback = FindEnvValue(ensure_default_env(), L"LOCALAPPDATA");
+    if (fallback.has_value() && !fallback->empty()) {
+      upsert(L"LOCALAPPDATA", std::move(*fallback));
+      result.synthesized_localappdata = was_absent;
+    } else if (was_absent) {
+      // Last-resort fallback if CreateEnvironmentBlock has no LOCALAPPDATA (e.g. minimal service token).
+      upsert(L"LOCALAPPDATA", L"");
+      result.synthesized_localappdata = true;
+    }
+  }
+
+  return result;
 }
 
 bool IsValidHandle(HANDLE h) noexcept {
@@ -579,9 +710,36 @@ void IgnoreConsoleCtrlC() {
   }
 }
 
+std::unordered_map<std::string, std::string> GetDefaultHostDirs() {
+  std::unordered_map<std::string, std::string> out;
+  const auto default_entries = ReadDefaultUserEnvironment();
+  static constexpr std::pair<const wchar_t*, const char*> kKeys[] = {
+      {L"SystemRoot", "SystemRoot"},
+      {L"ProgramFiles", "ProgramFiles"},
+      {L"ProgramFiles(x86)", "ProgramFiles(x86)"},
+      {L"ProgramData", "ProgramData"},
+      {L"USERPROFILE", "USERPROFILE"},
+  };
+  for (const auto& [wkey, u8key] : kKeys) {
+    if (auto val = FindEnvValue(default_entries, wkey); val.has_value()) {
+      out.emplace(u8key, WideToUtf8(*val));
+    }
+  }
+  if (out.find("SystemRoot") == out.end()) {
+    if (auto win_dir = ReadWindowsDirectory(); win_dir.has_value() && !win_dir->empty()) {
+      out.emplace("SystemRoot", WideToUtf8(*win_dir));
+    }
+  }
+  return out;
+}
+
+constexpr uint32_t kBootstrapStripLocalAppData = 1U << 0;
+
 struct BootstrapPayload {
   uint64_t child_stdin = 0;
   uint64_t child_control = 0;
+  uint32_t flags = 0;
+  uint32_t reserved = 0;
 };
 
 bool WriteAll(HANDLE handle, const void* data, size_t size) {
@@ -677,7 +835,8 @@ std::shared_ptr<PsecProcessSession> SpawnInSecurityEnvironment(const SpawnOption
 
   UniqueHandle job = CreateKillOnCloseJob();
   std::wstring command_line = BuildCommandLine(options.command, options.args);
-  std::vector<wchar_t> env_block = BuildEnvironmentBlock(options.env_overrides);
+  PreparedEnvironment prepared_env = PrepareEnvironmentEntries(options.env_overrides);
+  std::vector<wchar_t> env_block = EncodeEnvironmentBlock(prepared_env.entries);
   std::wstring cwd_wide = options.cwd.has_value() ? Utf8ToWide(*options.cwd) : std::wstring{};
 
   PROCESS_INFORMATION pi{};
@@ -713,6 +872,9 @@ std::shared_ptr<PsecProcessSession> SpawnInSecurityEnvironment(const SpawnOption
 
   if (has_control) {
     BootstrapPayload payload{};
+    if (prepared_env.synthesized_localappdata) {
+      payload.flags |= kBootstrapStripLocalAppData;
+    }
     HANDLE child_control = nullptr;
     if (!DuplicateHandle(
             GetCurrentProcess(),
@@ -795,6 +957,10 @@ uint32_t RunFd7Trampoline(const TrampolineOptions& options) {
 
   if (!IsValidHandle(child_control.h)) {
     throw std::runtime_error("RunFd7Trampoline: received invalid duplicated control handle");
+  }
+
+  if ((payload.flags & kBootstrapStripLocalAppData) != 0) {
+    SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
   }
 
   const HANDLE h_stdout = GetStdHandle(STD_OUTPUT_HANDLE);

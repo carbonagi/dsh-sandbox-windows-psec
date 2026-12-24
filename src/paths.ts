@@ -1,5 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, extname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export type ReadIsolation = 'strict' | 'host-read'
 
@@ -7,6 +9,30 @@ export interface CollectReadOnlyOptions {
   readonly readIsolation: ReadIsolation
   readonly extraReadOnlyPaths?: readonly string[]
   readonly env?: NodeJS.ProcessEnv
+  readonly fallbackEnv?: NodeJS.ProcessEnv
+}
+
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv | undefined, key: string): string | undefined {
+  if (!env) return undefined
+  const direct = env[key]
+  if (direct !== undefined) return direct
+  const lower = key.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower) return v
+  }
+  return undefined
+}
+
+function lookupEnv(
+  env: NodeJS.ProcessEnv,
+  fallbackEnv: NodeJS.ProcessEnv | undefined,
+  key: string,
+): string | undefined {
+  const primary = getEnvCaseInsensitive(env, key)?.trim()
+  if (primary && primary.length > 0) return primary
+  const fallback = getEnvCaseInsensitive(fallbackEnv, key)?.trim()
+  if (fallback && fallback.length > 0) return fallback
+  return undefined
 }
 
 /**
@@ -98,7 +124,7 @@ function resolveExecutableCandidates(argv0: string, env: NodeJS.ProcessEnv): str
   const trimmed = argv0.trim()
   if (trimmed.length === 0) return []
 
-  const pathextRaw = env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD'
+  const pathextRaw = getEnvCaseInsensitive(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD'
   const extensions = pathextRaw
     .split(';')
     .map(ext => ext.trim())
@@ -129,7 +155,7 @@ function resolveExecutableCandidates(argv0: string, env: NodeJS.ProcessEnv): str
     return found
   }
 
-  const pathEnv = env.PATH ?? env.Path ?? ''
+  const pathEnv = getEnvCaseInsensitive(env, 'PATH') ?? ''
   for (const rawDir of pathEnv.split(';')) {
     const dir = rawDir.trim().replace(/^"(.*)"$/u, '$1')
     if (dir.length === 0) continue
@@ -173,18 +199,31 @@ export function collectDefaultReadOnlyPaths(
   options: CollectReadOnlyOptions,
 ): string[] {
   const env = options.env ?? process.env
+  const fallbackEnv = options.fallbackEnv
   const collected: string[] = []
 
-  const userProfileRaw = env.USERPROFILE?.trim()
+  let userProfileRaw = lookupEnv(env, fallbackEnv, 'USERPROFILE')
+  if (!userProfileRaw && options.env === undefined) {
+    try {
+      const home = homedir().trim()
+      if (home.length > 0) userProfileRaw = home
+    } catch {
+      // Ignore if homedir cannot be resolved.
+    }
+  }
   const userProfileNormalized =
     userProfileRaw && userProfileRaw.length > 0 && existsSync(userProfileRaw)
       ? normalizeWinPath(userProfileRaw).toLowerCase()
       : undefined
 
-  // 1. Windows system directories
-  for (const key of ['SystemRoot', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramData'] as const) {
-    const val = env[key]
-    if (val && val.trim().length > 0) {
+  // 1. Windows system directories (falls back to OS defaults when caller strips env, e.g. PTC mode)
+  const systemRoot = lookupEnv(env, fallbackEnv, 'SystemRoot') ?? lookupEnv(env, fallbackEnv, 'WINDIR')
+  if (systemRoot) {
+    addDirectoryWithRealTarget(collected, systemRoot)
+  }
+  for (const key of ['ProgramFiles', 'ProgramFiles(x86)', 'ProgramData'] as const) {
+    const val = lookupEnv(env, fallbackEnv, key)
+    if (val) {
       addDirectoryWithRealTarget(collected, val)
     }
   }
@@ -201,7 +240,7 @@ export function collectDefaultReadOnlyPaths(
   }
 
   // 3. PATH directories (and their real targets), skipping volume roots and %USERPROFILE% in strict mode
-  const pathEnv = env.PATH ?? env.Path ?? ''
+  const pathEnv = getEnvCaseInsensitive(env, 'PATH') ?? ''
   for (const rawEntry of pathEnv.split(';')) {
     const entry = rawEntry.trim().replace(/^"(.*)"$/u, '$1')
     if (entry.length === 0) continue
@@ -226,6 +265,83 @@ export function collectDefaultReadOnlyPaths(
     const normalized = normalizeWinPath(extra)
     if (!isVolumeRoot(normalized)) {
       collected.push(normalized)
+    }
+  }
+
+  return dedupePathsCaseInsensitive(collected)
+}
+
+function findNodeModulesRoot(filePath: string): string | undefined {
+  const normalized = normalizeWinPath(filePath)
+  const lower = normalized.toLowerCase()
+  const marker = '\\node_modules\\'
+  const idx = lower.indexOf(marker)
+  if (idx === -1) return undefined
+  const root = normalized.slice(0, idx + '\\node_modules'.length)
+  return isExistingDirectory(root) ? root : undefined
+}
+
+/**
+ * Collect read-only directories required to load a control-pipe runtime bootstrap script
+ * (such as `@deepseek-ai/dsh-ptc-runtime-node/lib/process.js` when installed outside
+ * `dirname(process.execPath)`). Skips volume roots and `%USERPROFILE%`.
+ */
+export function collectControlBootstrapReadOnlyPaths(
+  args: readonly string[],
+  fallbackEnv?: NodeJS.ProcessEnv,
+): string[] {
+  let userProfileRaw = lookupEnv(process.env, fallbackEnv, 'USERPROFILE')
+  if (!userProfileRaw) {
+    try {
+      const home = homedir().trim()
+      if (home.length > 0) userProfileRaw = home
+    } catch {
+      // Ignore.
+    }
+  }
+  const userProfileLower =
+    userProfileRaw && existsSync(userProfileRaw)
+      ? normalizeWinPath(userProfileRaw).toLowerCase()
+      : undefined
+
+  const collected: string[] = []
+  const addCandidateDir = (dirPath: string): void => {
+    if (!isExistingDirectory(dirPath)) return
+    const normalized = normalizeWinPath(dirPath)
+    if (isVolumeRoot(normalized)) return
+    if (userProfileLower !== undefined && normalized.toLowerCase() === userProfileLower) return
+    collected.push(normalized)
+  }
+
+  const addFileRoot = (filePath: string): void => {
+    if (!isExistingFile(filePath)) return
+    const nmRoot = findNodeModulesRoot(filePath)
+    if (nmRoot) {
+      addCandidateDir(nmRoot)
+      return
+    }
+    addCandidateDir(dirname(filePath))
+  }
+
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i] ?? ''
+    if (token === '--eval' || token === '-e') {
+      const source = args[i + 1]
+      if (source !== undefined) {
+        for (const match of source.matchAll(/import\(\s*["'](file:\/\/\/[^"']+)["']\s*\)/gu)) {
+          try {
+            addFileRoot(fileURLToPath(match[1]!))
+          } catch {
+            // Ignore malformed URLs.
+          }
+        }
+      }
+      i++
+      continue
+    }
+    if (token.startsWith('-')) continue
+    if (isAbsolute(token) && /\.(?:[cm]?js|[cm]?ts)$/iu.test(token)) {
+      addFileRoot(token)
     }
   }
 

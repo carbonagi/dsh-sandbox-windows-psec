@@ -62,6 +62,7 @@ export interface PsecNativeAddon {
   probePsec(): PsecCapabilities
   buildPsecSpec(input: PsecSpecInput): Buffer
   ignoreConsoleCtrlC(): void
+  getDefaultHostDirs(): Record<string, string>
   spawnInSecurityEnvironment(options: SpawnOptions): PsecProcessHandle
   runFd7Trampoline(options: TrampolineOptions): number
 }

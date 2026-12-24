@@ -269,6 +269,21 @@ Napi::Value IgnoreConsoleCtrlC(const Napi::CallbackInfo& info) {
   return env.Undefined();
 }
 
+Napi::Value GetDefaultHostDirs(const Napi::CallbackInfo& info) {
+  Napi::Env env = info.Env();
+  try {
+    const auto dirs = psec::GetDefaultHostDirs();
+    Napi::Object out = Napi::Object::New(env);
+    for (const auto& [key, value] : dirs) {
+      out.Set(key, Napi::String::New(env, value));
+    }
+    return out;
+  } catch (const std::exception& ex) {
+    Napi::Error::New(env, ex.what()).ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+}
+
 Napi::Value SpawnInSecurityEnvironment(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   try {
@@ -361,6 +376,7 @@ Napi::Object InitAddon(Napi::Env env, Napi::Object exports) {
   exports.Set("probePsec", Napi::Function::New(env, ProbePsec));
   exports.Set("buildPsecSpec", Napi::Function::New(env, BuildPsecSpec));
   exports.Set("ignoreConsoleCtrlC", Napi::Function::New(env, IgnoreConsoleCtrlC));
+  exports.Set("getDefaultHostDirs", Napi::Function::New(env, GetDefaultHostDirs));
   exports.Set(
       "spawnInSecurityEnvironment",
       Napi::Function::New(env, SpawnInSecurityEnvironment));

@@ -105,12 +105,14 @@ export function buildPsecSpecInput(
   effectiveTempDir: string | undefined,
   hostCaps: PsecCapabilities,
   env?: NodeJS.ProcessEnv,
+  fallbackEnv?: NodeJS.ProcessEnv,
 ): PsecSpecInput {
   const normalizedWorkspace = normalizeWinPath(spec.workspaceRoot)
   const defaultReadOnly = collectDefaultReadOnlyPaths(argv0, {
     readIsolation: spec.readIsolation,
     extraReadOnlyPaths: spec.extraReadOnlyPaths,
     env,
+    fallbackEnv,
   })
 
   let fsReadWrite: string[] = []

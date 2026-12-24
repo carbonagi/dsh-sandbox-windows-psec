@@ -427,4 +427,157 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('launches cleanly under PTC-style stripped env (missing LOCALAPPDATA, USERPROFILE, ProgramFiles, SystemRoot) with valid TEMP and FD 7 control pipe', async () => {
+    const workspace = makeTempDir('psec-e2e-ptc-env-ws-')
+    const sensitiveDir = mkdtempSync(join(homedir(), '.dsh-psec-ptc-secret-'))
+    cleanupPaths.push(sensitiveDir)
+    const sensitiveFile = join(sensitiveDir, 'secret.txt')
+    writeFileSync(sensitiveFile, 'ptc-profile-secret', 'utf8')
+
+    // Match @deepseek-ai/dsh-ptc-runtime-node STARTUP_ENVIRONMENT_NAMES (no LOCALAPPDATA, USERPROFILE, ProgramFiles, etc.)
+    const ptcStartupNames = new Set(['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP'])
+    const strippedEnv: NodeJS.ProcessEnv = {}
+    for (const [k, v] of Object.entries(process.env)) {
+      if (ptcStartupNames.has(k.toUpperCase()) && v !== undefined) {
+        strippedEnv[k] = v
+      }
+    }
+
+    // 1. Direct workspace-write run with stripped env: TEMP must be an absolute writable directory,
+    //    ProgramFiles must still be readable via OS fallback, and strict mode must still block %USERPROFILE%.
+    const strictWwSpec = baseSpec(workspace, { mode: 'workspace-write', readIsolation: 'strict' })
+    const directProbe = runConfined(
+      strictWwSpec,
+      process.execPath,
+      [
+        '-e',
+        [
+          "const fs = require('node:fs');",
+          "const path = require('node:path');",
+          'const temp = process.env.TEMP;',
+          "if (!temp || !/^[a-zA-Z]:\\\\/.test(temp)) throw new Error('invalid TEMP: ' + temp);",
+          "const probeFile = path.join(temp, 'ptc-temp-probe.txt');",
+          "fs.writeFileSync(probeFile, 'ok');",
+          `let secretRead = false; try { fs.readFileSync(${JSON.stringify(sensitiveFile)}, 'utf8'); secretRead = true; } catch {}`,
+          `const pfExists = fs.existsSync(${JSON.stringify(process.env.ProgramFiles ?? 'C:\\Program Files')});`,
+          'console.log(JSON.stringify({ temp, secretRead, pfExists }));',
+        ].join(' '),
+      ],
+      { env: strippedEnv },
+    )
+    expect(directProbe.stderr).toBe('')
+    expect(directProbe.status).toBe(0)
+    const directInfo = JSON.parse(directProbe.stdout.trim()) as {
+      temp: string
+      secretRead: boolean
+      pfExists: boolean
+    }
+    expect(directInfo.secretRead).toBe(false)
+    expect(directInfo.pfExists).toBe(true)
+
+    // 2. host-read mode still resolves %USERPROFILE% even when USERPROFILE is stripped from env
+    const hostReadSpec = baseSpec(workspace, { mode: 'read-only', readIsolation: 'host-read' })
+    const hostReadProbe = runConfined(
+      hostReadSpec,
+      process.execPath,
+      ['-e', `console.log(require('node:fs').readFileSync(${JSON.stringify(sensitiveFile)}, 'utf8'))`],
+      { env: strippedEnv },
+    )
+    expect(hostReadProbe.status).toBe(0)
+    expect(hostReadProbe.stdout.trim()).toBe('ptc-profile-secret')
+
+    // 3. Even when both SYSTEMROOT and LOCALAPPDATA are omitted, GetWindowsDirectoryW + default env fallback succeeds
+    const minimalEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      PATHEXT: process.env.PATHEXT,
+    }
+    const minimalProbe = runConfined(
+      baseSpec(workspace, { mode: 'read-only' }),
+      process.execPath,
+      ['-e', "console.log('minimal-ok')"],
+      { env: minimalEnv },
+    )
+    expect(minimalProbe.stderr).toBe('')
+    expect(minimalProbe.status).toBe(0)
+    expect(minimalProbe.stdout.trim()).toBe('minimal-ok')
+
+    // 4. FD 7 control pipe (PTC mode) under stripped env: trampoline strips synthesized LOCALAPPDATA
+    //    from the target child while preserving a valid writable TEMP and working duplex pipe.
+    const encodedWw = encodeRunnerSpec(strictWwSpec)
+    const ptcChildScript = `
+      const { openInheritedControlChannel } = await import('@deepseek-ai/dsh-subprocess/control');
+      const { writeFileSync } = await import('node:fs');
+      const { join } = await import('node:path');
+      const ch = openInheritedControlChannel();
+      const temp = process.env.TEMP;
+      writeFileSync(join(temp, 'ptc-fd7-temp.txt'), 'ok');
+      ch.on('data', (chunk) => {
+        const reply = JSON.stringify({
+          echo: chunk.toString('utf8'),
+          hasLocalAppData: Object.prototype.hasOwnProperty.call(process.env, 'LOCALAPPDATA'),
+          tempAbsolute: typeof temp === 'string' && /^[a-zA-Z]:\\\\/.test(temp),
+        });
+        ch.write(reply, () => ch.end());
+      });
+    `
+
+    const ctx = new Context()
+    await ctx.plugin(LocalSubprocessRuntime)
+    try {
+      const stripOverrides: NodeJS.ProcessEnv = Object.fromEntries(
+        Object.keys(process.env)
+          .filter(k => !ptcStartupNames.has(k.toUpperCase()))
+          .map(k => [k, undefined]),
+      )
+      const handle = ctx.subprocess.spawn({
+        argv: [
+          process.execPath,
+          RUNNER_PATH,
+          '--spec-b64',
+          encodedWw,
+          '--',
+          process.execPath,
+          '--input-type=module',
+          '-e',
+          ptcChildScript,
+        ],
+        cwd: process.cwd(),
+        env: stripOverrides,
+        stdio: {
+          stdin: 'ignore',
+          stdout: { maxBytes: 4096 },
+          stderr: { maxBytes: 4096 },
+          control: 'pipe',
+        },
+        graceMs: 2000,
+      })
+
+      const replyPromise = (async () => {
+        const chunks: Buffer[] = []
+        for await (const chunk of handle.control!) {
+          chunks.push(Buffer.from(chunk as Uint8Array))
+        }
+        return Buffer.concat(chunks).toString('utf8')
+      })()
+
+      handle.control!.write('ptc-ping')
+      const [replyRaw, done] = await Promise.all([replyPromise, handle.done])
+
+      expect(handle.collected.stderr?.readFrom(0).text ?? '').toBe('')
+      expect(done).toEqual({ exitCode: 0, signal: null })
+      const reply = JSON.parse(replyRaw) as {
+        echo: string
+        hasLocalAppData: boolean
+        tempAbsolute: boolean
+      }
+      expect(reply).toEqual({
+        echo: 'ptc-ping',
+        hasLocalAppData: false,
+        tempAbsolute: true,
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })
