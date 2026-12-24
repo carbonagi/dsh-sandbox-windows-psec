@@ -2,38 +2,37 @@
 
 [简体中文](./README.md) | **English**
 
-Windows 11 native **Process Security Environment (PSEC)** sandbox provider plugin for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness).
-
-Seamlessly replaces `@deepseek-ai/dsh-sandbox-local` via `dsh.bundle` (`cordis.patch.yml`) without modifying any `dsh` source code. Disabling or removing this plugin automatically restores the built-in sandbox provider.
+Windows 11 native **Process Security Environment (PSEC)** sandbox plugin for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness).
 
 ## Features
 
-- **Windows 11 Native PSEC (`processmodel.dll`)**: Uses `CreateProcessSecurityEnvironment` + `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT` for kernel-level filesystem isolation with **zero NTFS DACL mutations**.
-- **Full Enforcement (`enforcement: 'full'`)**: Blocks unauthorized writes, reparse-point/junction escapes, and cross-boundary moves/deletes at the kernel level, and supports `additionalWritableRoots`.
-- **Strict Read Isolation by Default (`readIsolation: 'strict'`)**: Only grants read-only access to Windows system directories, `argv[0]` & `PATH` toolchain directories (with symlink/junction target resolution), `workspaceRoot`, and user-configured `extraReadOnlyPaths`. Blocks reads to sensitive user profile files (e.g., `.ssh`, credentials, sibling projects). Set `readIsolation: 'host-read'` if user profile reads are needed.
-- **Compatible Network & UI Defaults**: Defaults to `networkAccess: 'allow'` and unrestricted Win32k/UI (`disallowWin32kSystemCalls: false`, `uiRestrictions: 0`), matching official `dsh` sandbox behavior while exposing config options to tighten either.
-- **FD 7 Control Pipe Forwarding**: Supports `DSH_SUBPROCESS_CONTROL=pipe` via MSVC CRT `STARTUPINFOW.cbReserved2 / lpReserved2` and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
+- **No File Permission Changes**: Isolates processes directly in the kernel using Windows 11 native sandboxing without modifying NTFS permissions on your workspace or host directories, leaving no permission residue behind.
+- **Write & Escape Protection**: Blocks unauthorized writes, deletions, cross-directory moves, and junction-based workspace escapes at the kernel level, while supporting additional writable directories.
+- **Strict Read Isolation by Default**: Limits reads to the workspace, system directories, and required tool paths by default, blocking access to sensitive user-profile files such as `.ssh`, credentials, and sibling projects. Can be relaxed via configuration if needed.
+- **Drop-In `dsh` Compatibility**: Keeps networking enabled and leaves desktop/terminal components unrestricted by default so tools like PowerShell and Node run smoothly out of the box, with configuration options to block network access or tighten restrictions on demand.
 
 ## Requirements
 
-- Windows 11 (with `processmodel.dll` PSEC support)
+- Windows 11 (with native PSEC support)
 - Node.js >= 22.0.0
 - DeepSeek Harness (`dsh`) >= `0.4.0-alpha.1`
 - Building from source: Visual Studio Build Tools (MSVC C++23), CMake >= 3.20
 
 ## Installation in DeepSeek Harness
 
+Add this plugin to your target `dsh` profile:
+
 ```powershell
 dsh plugin --profile <profile-name> add <path-to-dsh-sandbox-windows-psec>
 ```
 
-Inspect active composition:
+Inspect active composition (`id: sandbox` should show `disabled: true`, with `id: sandbox-windows-psec` active):
 
 ```powershell
 dsh --profile <profile-name> --dump-config
 ```
 
-Remove the plugin to restore `@deepseek-ai/dsh-sandbox-local`:
+Remove the plugin to restore the built-in `@deepseek-ai/dsh-sandbox-local`:
 
 ```powershell
 dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
@@ -43,12 +42,19 @@ dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` restricts reads to system/toolchain/workspace paths; `'host-read'` also grants read-only access to `%USERPROFILE%`. |
-| `networkAccess` | `'allow' \| 'deny'` | `'allow'` | Controls PSEC network egress and capabilities. |
-| `extraReadOnlyPaths` | `string[]` | `[]` | Additional host directories granted read-only access. |
-| `deniedPaths` | `string[]` | `[]` | Paths explicitly denied read and write access (`fs_deny`). |
-| `uiRestrictions` | `number` | `0` | Optional `JOB_OBJECT_UILIMIT_*` bitmask passed to PSEC `ui_restrictions`. |
-| `disallowWin32kSystemCalls` | `boolean` | `false` | Optional PSEC `disallow_win32k_system_calls` flag. |
+| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` restricts reads to system, toolchain, and workspace paths; `'host-read'` also grants read-only access to `%USERPROFILE%`. |
+| `networkAccess` | `'allow' \| 'deny'` | `'allow'` | Controls whether sandboxed processes can access the network. |
+| `extraReadOnlyPaths` | `string[]` | `[]` | Additional host paths granted read-only access. |
+| `deniedPaths` | `string[]` | `[]` | Paths explicitly denied both read and write access. |
+| `uiRestrictions` | `number` | `0` | Optional `JOB_OBJECT_UILIMIT_*` restriction bitmask. |
+| `disallowWin32kSystemCalls` | `boolean` | `false` | Optional toggle to block Win32k system calls. |
+
+## Implementation Notes
+
+- **Kernel Sandbox API**: A C++23 native addon calls `CreateProcessSecurityEnvironment` in `processmodel.dll` and attaches `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT`, reporting `enforcement: 'full'` to `dsh` with no legacy restricted-token or ACL fallback.
+- **Read-Only Allowlist Resolution**: Under `readIsolation: 'strict'`, collects `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, and toolchain directories from `argv[0]` and `PATH` (resolving symlink/junction real targets), and subtracts any paths present in the writable list under `workspace-write` so PSEC does not downgrade them to read-only.
+- **Plugin Replacement**: Uses `cordis.patch.yml` via `dsh.bundle` to disable the built-in `id: sandbox` (`@deepseek-ai/dsh-sandbox-local`) and mount `id: sandbox-windows-psec`.
+- **Control Pipe Forwarding**: Supports `DSH_SUBPROCESS_CONTROL=pipe` by reconstructing the FD 7 duplex control pipe inside the confined process with clean EOF propagation on child exit.
 
 ## Development
 
