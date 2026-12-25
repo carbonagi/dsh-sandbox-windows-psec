@@ -14,7 +14,7 @@
 ## 环境要求
 
 - Windows 11（需系统支持原生 PSEC）
-- Node.js >= 22.0.0
+- Node.js >= 22.13.0
 - DeepSeek Harness (`dsh`) >= `0.4.0-alpha.1`
 - 从源码编译：Visual Studio Build Tools（支持 MSVC C++23）、CMake >= 3.20
 

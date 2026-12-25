@@ -8,7 +8,7 @@
     "win32"
   ],
   "engines": {
-    "node": ">=22.0.0",
+    "node": ">=22.13.0",
     "dsh": ">=0.4.0-alpha.1"
   },
   "main": "lib/index.js",
@@ -32,6 +32,8 @@
     "lib",
     "locale/*.json",
     "native",
+    "scripts",
+    "src",
     "README.md",
     "README.en.md"
   ],
@@ -44,12 +46,12 @@
     }
   },
   "scripts": {
-    "build:native": "cmake-js compile -d native -O build",
+    "build:native": "node scripts/build-native.mjs",
     "build:ts": "tsc -p tsconfig.json",
     "build": "pnpm run build:native && pnpm run build:ts",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "vitest run",
-    "install": "cmake-js compile -d native -O build"
+    "install": "node scripts/install.mjs"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.20.2-alpha.3",

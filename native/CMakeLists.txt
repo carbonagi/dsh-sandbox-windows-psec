@@ -9,15 +9,17 @@ if(NOT WIN32)
   message(FATAL_ERROR "psec_native is only supported on Windows 11")
 endif()
 
-execute_process(
-  COMMAND node -p "require('node-addon-api').include"
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
-  OUTPUT_VARIABLE NODE_ADDON_API_DIR
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  RESULT_VARIABLE NODE_ADDON_API_RESULT
-)
-if(NOT NODE_ADDON_API_RESULT EQUAL 0)
-  message(FATAL_ERROR "Failed to resolve node-addon-api include directory")
+if(NOT DEFINED NODE_ADDON_API_DIR OR "${NODE_ADDON_API_DIR}" STREQUAL "")
+  execute_process(
+    COMMAND node -p "require('node-addon-api').include"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+    OUTPUT_VARIABLE NODE_ADDON_API_DIR
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE NODE_ADDON_API_RESULT
+  )
+  if(NOT NODE_ADDON_API_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to resolve node-addon-api include directory")
+  endif()
 endif()
 string(REPLACE "\"" "" NODE_ADDON_API_DIR "${NODE_ADDON_API_DIR}")
 
@@ -35,7 +37,7 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
-  "${CMAKE_JS_INC}"
+  ${CMAKE_JS_INC}
   "${NODE_ADDON_API_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
@@ -66,7 +68,13 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 )
 
 if(MSVC AND CMAKE_JS_NODELIB_DEF AND CMAKE_JS_NODELIB_TARGET)
+  set(_NODELIB_FLAGS ${CMAKE_STATIC_LINKER_FLAGS})
+  separate_arguments(_NODELIB_FLAGS)
   execute_process(
-    COMMAND "${CMAKE_AR}" /def:${CMAKE_JS_NODELIB_DEF} /out:${CMAKE_JS_NODELIB_TARGET} ${CMAKE_STATIC_LINKER_FLAGS}
+    COMMAND "${CMAKE_AR}" "/def:${CMAKE_JS_NODELIB_DEF}" "/out:${CMAKE_JS_NODELIB_TARGET}" ${_NODELIB_FLAGS}
+    RESULT_VARIABLE NODELIB_RESULT
   )
+  if(NOT NODELIB_RESULT EQUAL 0)
+    message(FATAL_ERROR "Failed to generate node.lib from ${CMAKE_JS_NODELIB_DEF}")
+  endif()
 endif()
