@@ -42,7 +42,7 @@ dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` 仅允许读取系统、工具链与工作区目录；`'host-read'` 额外授予 `%USERPROFILE%` 只读权限。 |
+| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` 仅允许读取系统、工具链、DeepSeek Harness 主运行时与工作区目录；`'host-read'` 额外授予 `%USERPROFILE%` 只读权限。 |
 | `networkAccess` | `'allow' \| 'deny'` | `'allow'` | 控制沙箱内是否允许访问网络。 |
 | `extraReadOnlyPaths` | `string[]` | `[]` | 额外授予只读权限的宿主机路径列表。 |
 | `deniedPaths` | `string[]` | `[]` | 显式禁止读写访问的路径列表。 |
@@ -52,7 +52,7 @@ dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
 ## 实现说明
 
 - **沙箱内核接口**：通过 C++23 原生扩展调用 `processmodel.dll` 的 `CreateProcessSecurityEnvironment` 与 `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT`，向 `dsh` 报告 `enforcement: 'full'`，不做旧版受限令牌或 ACL 回退。
-- **只读白名单推导**：`readIsolation: 'strict'` 模式下自动收集 `%SystemRoot%`、`%ProgramFiles%`、`%ProgramFiles(x86)%`、`%ProgramData%`、`argv[0]` 与 `PATH` 中的工具链目录并解析符号链接/联接点真实目标，同时在 `workspace-write` 模式下剔除与可写列表重复的路径，避免 PSEC 降级为只读。
+- **只读白名单推导**：`readIsolation: 'strict'` 模式下自动收集 `%SystemRoot%`、`%ProgramFiles%`、`%ProgramFiles(x86)%`、`%ProgramData%`、`argv[0]` 与 `PATH` 中的工具链目录，以及已存在的 DeepSeek Harness 主运行时目录（`<DSH_HOME>\dsh-runtimes\dsh-primary-runtime` 与 `DSH_PRIMARY_RUNTIME`，不放开 `<DSH_HOME>` 本身），并解析符号链接/联接点真实目标，同时在 `workspace-write` 模式下剔除与可写列表重复的路径，避免 PSEC 降级为只读。
 - **插件替换机制**：通过 `dsh.bundle` 中的 `cordis.patch.yml` 禁用官方的 `id: sandbox`（`@deepseek-ai/dsh-sandbox-local`）并挂载 `id: sandbox-windows-psec`。
 - **控制管道透传**：兼容 `DSH_SUBPROCESS_CONTROL=pipe` 协议，在隔离进程内重建 FD 7 双工控制管道并保持子进程退出时的干净 EOF。
 

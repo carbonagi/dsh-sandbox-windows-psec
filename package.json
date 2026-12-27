@@ -1,6 +1,6 @@
 {
   "name": "dsh-sandbox-windows-psec",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Windows 11 native PSEC (Process Security Environment) sandbox provider plugin for DeepSeek Harness (dsh)",
   "license": "MIT",
   "type": "module",

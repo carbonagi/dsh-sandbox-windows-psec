@@ -42,7 +42,7 @@ dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` restricts reads to system, toolchain, and workspace paths; `'host-read'` also grants read-only access to `%USERPROFILE%`. |
+| `readIsolation` | `'strict' \| 'host-read'` | `'strict'` | `'strict'` restricts reads to system, toolchain, DeepSeek Harness primary runtime, and workspace paths; `'host-read'` also grants read-only access to `%USERPROFILE%`. |
 | `networkAccess` | `'allow' \| 'deny'` | `'allow'` | Controls whether sandboxed processes can access the network. |
 | `extraReadOnlyPaths` | `string[]` | `[]` | Additional host paths granted read-only access. |
 | `deniedPaths` | `string[]` | `[]` | Paths explicitly denied both read and write access. |
@@ -52,7 +52,7 @@ dsh plugin --profile <profile-name> remove dsh-sandbox-windows-psec
 ## Implementation Notes
 
 - **Kernel Sandbox API**: A C++23 native addon calls `CreateProcessSecurityEnvironment` in `processmodel.dll` and attaches `PROC_THREAD_ATTRIBUTE_SECURITY_ENVIRONMENT`, reporting `enforcement: 'full'` to `dsh` with no legacy restricted-token or ACL fallback.
-- **Read-Only Allowlist Resolution**: Under `readIsolation: 'strict'`, collects `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, and toolchain directories from `argv[0]` and `PATH` (resolving symlink/junction real targets), and subtracts any paths present in the writable list under `workspace-write` so PSEC does not downgrade them to read-only.
+- **Read-Only Allowlist Resolution**: Under `readIsolation: 'strict'`, collects `%SystemRoot%`, `%ProgramFiles%`, `%ProgramFiles(x86)%`, `%ProgramData%`, toolchain directories from `argv[0]` and `PATH`, and existing DeepSeek Harness primary runtime directories (`<DSH_HOME>\dsh-runtimes\dsh-primary-runtime` and `DSH_PRIMARY_RUNTIME`, without exposing `<DSH_HOME>` itself), resolving symlink/junction real targets and subtracting any paths present in the writable list under `workspace-write` so PSEC does not downgrade them to read-only.
 - **Plugin Replacement**: Uses `cordis.patch.yml` via `dsh.bundle` to disable the built-in `id: sandbox` (`@deepseek-ai/dsh-sandbox-local`) and mount `id: sandbox-windows-psec`.
 - **Control Pipe Forwarding**: Supports `DSH_SUBPROCESS_CONTROL=pipe` by reconstructing the FD 7 duplex control pipe inside the confined process with clean EOF propagation on child exit.
 

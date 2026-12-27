@@ -14,7 +14,13 @@ import {
 } from '@deepseek-ai/dsh-sandbox'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
-import { isTempRootInsideWorkspace, type ReadIsolation } from './paths.js'
+import {
+  DSH_PRIMARY_RUNTIME_DIR,
+  DSH_RUNTIMES_DIR,
+  collectDshRuntimeReadOnlyPaths,
+  isTempRootInsideWorkspace,
+  type ReadIsolation,
+} from './paths.js'
 import { encodeRunnerSpec, type NetworkAccess, type RunnerSpec } from './policy.js'
 
 export const RUNNER_SIGNATURE = 'windows-psec-run'
@@ -39,7 +45,8 @@ export interface Config {
   /**
    * Filesystem read isolation policy.
    * - `strict` (default): only system directories, `argv[0]` & `PATH` toolchain directories,
-   *   `workspaceRoot`, and `extraReadOnlyPaths` are readable. Blocks sensitive `%USERPROFILE%` paths.
+   *   DeepSeek Harness primary runtime directories, `workspaceRoot`, and `extraReadOnlyPaths`
+   *   are readable. Blocks sensitive `%USERPROFILE%` paths.
    * - `host-read`: additionally grants read-only access to `%USERPROFILE%`.
    */
   readIsolation?: ReadIsolation
@@ -149,11 +156,14 @@ export class WindowsPsecSandboxProvider extends SandboxProvider {
       }
     }
 
+    const runtimeReadOnlyPaths = this.resolveHostRuntimeReadOnlyPaths()
+
     const runnerSpec: RunnerSpec = {
       mode: normalizedPolicy.mode,
       workspaceRoot: canonicalWorkspace,
       additionalWritableRoots,
       ...(sessionTempDir === undefined ? {} : { sessionTempDir }),
+      ...(runtimeReadOnlyPaths.length === 0 ? {} : { runtimeReadOnlyPaths }),
       readIsolation: this.readIsolation,
       networkAccess: this.networkAccess,
       extraReadOnlyPaths: this.extraReadOnlyPaths,
@@ -171,6 +181,29 @@ export class WindowsPsecSandboxProvider extends SandboxProvider {
       denialSignatures: DENIAL_SIGNATURES,
       runnerFailureRules: RUNNER_FAILURE_RULES,
     }
+  }
+
+  private resolveHostRuntimeReadOnlyPaths(): string[] {
+    let installedRuntimePath: string | undefined
+    const dshHomePath: unknown = this.ctx.get?.('dshHomePath')
+    if (typeof dshHomePath === 'function') {
+      try {
+        const candidate: unknown = (dshHomePath as (...segments: string[]) => unknown)(
+          DSH_RUNTIMES_DIR,
+          DSH_PRIMARY_RUNTIME_DIR,
+        )
+        if (typeof candidate === 'string' && candidate.trim().length > 0) {
+          installedRuntimePath = candidate
+        }
+      } catch {
+        // Fall back to resolveDshHome() via collectDshRuntimeReadOnlyPaths.
+      }
+    }
+
+    return collectDshRuntimeReadOnlyPaths({
+      readIsolation: this.readIsolation,
+      installedRuntimePath,
+    })
   }
 
   private hostTempRoot(): string {

@@ -18,7 +18,9 @@ import WindowsPsecSandboxProvider, {
   RUNNER_FAILURE_EXIT,
   RUNNER_SIGNATURE,
 } from '../src/index.js'
-import { decodeRunnerSpec } from '../src/policy.js'
+import type { PsecCapabilities } from '../src/native.js'
+import { DSH_PRIMARY_RUNTIME_DIR, DSH_RUNTIMES_DIR, normalizeWinPath } from '../src/paths.js'
+import { buildPsecSpecInput, decodeRunnerSpec } from '../src/policy.js'
 
 const cleanupPaths: string[] = []
 
@@ -334,5 +336,166 @@ describe('WindowsPsecSandboxProvider DSH integration', () => {
     expect(byId.get('sandbox')?.disabled).toBe(true)
     expect(byId.get('sandbox-windows-psec')?.name).toBe('dsh-sandbox-windows-psec')
     expect(byId.get('sandbox-windows-psec')?.disabled).toBeUndefined()
+  })
+
+  it('dynamically picks up lazily created DSH primary runtime directories on subsequent confine() calls', async () => {
+    const workspace = makeTempDir('psec-integ-lazy-ws-')
+    const customDshHome = makeTempDir('psec-integ-lazy-dsh-')
+    const runtimeDir = join(customDshHome, DSH_RUNTIMES_DIR, DSH_PRIMARY_RUNTIME_DIR)
+    const normalizedRuntime = normalizeWinPath(runtimeDir)
+
+    const prevPrimaryRuntime = process.env.DSH_PRIMARY_RUNTIME
+    delete process.env.DSH_PRIMARY_RUNTIME
+
+    const ctx = new Context()
+    ctx.provide('dshHomePath', (...segments: string[]) => join(customDshHome, ...segments))
+    await ctx.plugin(WindowsPsecSandboxProvider)
+
+    try {
+      // First confine(): runtime directory does not exist yet
+      const first = await ctx.sandbox.confine(['pwsh.exe'], {
+        mode: 'read-only',
+        workspaceRoot: workspace,
+      })
+      const firstSpec = decodeRunnerSpec(first.argv[first.argv.indexOf('--spec-b64') + 1]!)
+      expect(firstSpec.runtimeReadOnlyPaths ?? []).not.toContain(normalizedRuntime)
+
+      // Simulate lazy installation by load_workspace_dependencies
+      mkdirSync(runtimeDir, { recursive: true })
+
+      // Second confine(): runtime directory is now automatically included
+      const second = await ctx.sandbox.confine(['pwsh.exe'], {
+        mode: 'read-only',
+        workspaceRoot: workspace,
+      })
+      const secondSpec = decodeRunnerSpec(second.argv[second.argv.indexOf('--spec-b64') + 1]!)
+      expect(
+        (secondSpec.runtimeReadOnlyPaths ?? []).map(p => p.toLowerCase()),
+      ).toContain(normalizedRuntime.toLowerCase())
+      expect(
+        (secondSpec.runtimeReadOnlyPaths ?? []).map(p => p.toLowerCase()),
+      ).not.toContain(normalizeWinPath(customDshHome).toLowerCase())
+    } finally {
+      if (prevPrimaryRuntime === undefined) {
+        delete process.env.DSH_PRIMARY_RUNTIME
+      } else {
+        process.env.DSH_PRIMARY_RUNTIME = prevPrimaryRuntime
+      }
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('propagates host dshHomePath and DSH_PRIMARY_RUNTIME through confine() even when child env is stripped, while respecting deniedPaths', async () => {
+    const workspace = makeTempDir('psec-integ-host-rt-ws-')
+    const customDshHome = makeTempDir('psec-integ-host-rt-dsh-')
+    const installedRuntime = join(customDshHome, DSH_RUNTIMES_DIR, DSH_PRIMARY_RUNTIME_DIR)
+    mkdirSync(installedRuntime, { recursive: true })
+    writeFileSync(join(customDshHome, '.credentials.yaml'), 'secret-token', 'utf8')
+
+    const inPlaceRuntime = makeTempDir('psec-integ-host-rt-inplace-')
+
+    const prevPrimaryRuntime = process.env.DSH_PRIMARY_RUNTIME
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_PRIMARY_RUNTIME = inPlaceRuntime
+    delete process.env.DSH_HOME
+
+    const fullCaps: PsecCapabilities = {
+      v1Supported: true,
+      majorVersion: 1,
+      minorVersion: 1,
+      supportFlags: 0xf,
+      fsDeny: true,
+      fsEnumerate: true,
+      networkIngress: true,
+    }
+
+    const ctx = new Context()
+    ctx.provide('dshHomePath', (...segments: string[]) => join(customDshHome, ...segments))
+    await ctx.plugin(WindowsPsecSandboxProvider)
+
+    try {
+      const confined = await ctx.sandbox.confine(['pwsh.exe'], {
+        mode: 'workspace-write',
+        workspaceRoot: workspace,
+      })
+      const decoded = decodeRunnerSpec(confined.argv[confined.argv.indexOf('--spec-b64') + 1]!)
+
+      // Child env stripped of DSH_HOME and DSH_PRIMARY_RUNTIME (e.g. PTC mode)
+      const strippedChildEnv: NodeJS.ProcessEnv = { PATH: '' }
+      const psecSpec = buildPsecSpecInput(decoded, 'pwsh.exe', undefined, fullCaps, strippedChildEnv)
+      const roLower = (psecSpec.fsReadOnly ?? []).map(p => p.toLowerCase())
+
+      expect(roLower).toContain(normalizeWinPath(installedRuntime).toLowerCase())
+      expect(roLower).toContain(normalizeWinPath(inPlaceRuntime).toLowerCase())
+      expect(roLower).not.toContain(normalizeWinPath(customDshHome).toLowerCase())
+
+      // deniedPaths configured on provider overrides the auto-allowed runtime directory
+      const denyCtx = new Context()
+      denyCtx.provide('dshHomePath', (...segments: string[]) => join(customDshHome, ...segments))
+      await denyCtx.plugin(WindowsPsecSandboxProvider, {
+        deniedPaths: [installedRuntime],
+      })
+      try {
+        const denyConfined = await denyCtx.sandbox.confine(['pwsh.exe'], {
+          mode: 'read-only',
+          workspaceRoot: workspace,
+        })
+        const denyDecoded = decodeRunnerSpec(
+          denyConfined.argv[denyConfined.argv.indexOf('--spec-b64') + 1]!,
+        )
+        const denyPsecSpec = buildPsecSpecInput(
+          denyDecoded,
+          'pwsh.exe',
+          undefined,
+          fullCaps,
+          strippedChildEnv,
+        )
+        const denyRoLower = (denyPsecSpec.fsReadOnly ?? []).map(p => p.toLowerCase())
+        const denyListLower = (denyPsecSpec.fsDeny ?? []).map(p => p.toLowerCase())
+
+        expect(denyRoLower).not.toContain(normalizeWinPath(installedRuntime).toLowerCase())
+        expect(denyListLower).toContain(normalizeWinPath(installedRuntime).toLowerCase())
+      } finally {
+        await denyCtx.fiber.dispose()
+      }
+
+      // Throwing dshHomePath falls back cleanly to host DSH_HOME
+      const fallbackHome = makeTempDir('psec-integ-host-rt-fallback-')
+      const fallbackRuntime = join(fallbackHome, DSH_RUNTIMES_DIR, DSH_PRIMARY_RUNTIME_DIR)
+      mkdirSync(fallbackRuntime, { recursive: true })
+      process.env.DSH_HOME = fallbackHome
+
+      const throwCtx = new Context()
+      throwCtx.provide('dshHomePath', () => {
+        throw new Error('simulated dshHomePath failure')
+      })
+      await throwCtx.plugin(WindowsPsecSandboxProvider)
+      try {
+        const fbConfined = await throwCtx.sandbox.confine(['pwsh.exe'], {
+          mode: 'read-only',
+          workspaceRoot: workspace,
+        })
+        const fbDecoded = decodeRunnerSpec(
+          fbConfined.argv[fbConfined.argv.indexOf('--spec-b64') + 1]!,
+        )
+        expect(
+          (fbDecoded.runtimeReadOnlyPaths ?? []).map(p => p.toLowerCase()),
+        ).toContain(normalizeWinPath(fallbackRuntime).toLowerCase())
+      } finally {
+        await throwCtx.fiber.dispose()
+      }
+    } finally {
+      if (prevPrimaryRuntime === undefined) {
+        delete process.env.DSH_PRIMARY_RUNTIME
+      } else {
+        process.env.DSH_PRIMARY_RUNTIME = prevPrimaryRuntime
+      }
+      if (prevDshHome === undefined) {
+        delete process.env.DSH_HOME
+      } else {
+        process.env.DSH_HOME = prevDshHome
+      }
+      await ctx.fiber.dispose()
+    }
   })
 })

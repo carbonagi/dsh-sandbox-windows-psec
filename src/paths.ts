@@ -5,11 +5,27 @@ import { fileURLToPath } from 'node:url'
 
 export type ReadIsolation = 'strict' | 'host-read'
 
+export const DSH_RUNTIMES_DIR = 'dsh-runtimes'
+export const DSH_PRIMARY_RUNTIME_DIR = 'dsh-primary-runtime'
+
 export interface CollectReadOnlyOptions {
   readonly readIsolation: ReadIsolation
   readonly extraReadOnlyPaths?: readonly string[]
+  readonly runtimeReadOnlyPaths?: readonly string[]
   readonly env?: NodeJS.ProcessEnv
   readonly fallbackEnv?: NodeJS.ProcessEnv
+}
+
+export interface ResolveDshHomeOptions {
+  readonly env?: NodeJS.ProcessEnv
+  readonly fallbackEnv?: NodeJS.ProcessEnv
+}
+
+export interface CollectDshRuntimeOptions {
+  readonly readIsolation: ReadIsolation
+  readonly env?: NodeJS.ProcessEnv
+  readonly fallbackEnv?: NodeJS.ProcessEnv
+  readonly installedRuntimePath?: string
 }
 
 function getEnvCaseInsensitive(env: NodeJS.ProcessEnv | undefined, key: string): string | undefined {
@@ -185,12 +201,168 @@ function addDirectoryWithRealTarget(target: string[], dirPath: string): void {
   }
 }
 
+function resolveUserProfile(
+  env: NodeJS.ProcessEnv,
+  fallbackEnv: NodeJS.ProcessEnv | undefined,
+  allowOsHomedirFallback: boolean,
+): string | undefined {
+  const fromEnv = lookupEnv(env, fallbackEnv, 'USERPROFILE')
+  if (fromEnv) return fromEnv
+  if (allowOsHomedirFallback) {
+    try {
+      const home = homedir().trim()
+      if (home.length > 0) return home
+    } catch {
+      // Ignore if homedir cannot be resolved.
+    }
+  }
+  return undefined
+}
+
+function expandHomePath(rawPath: string, homeDir: string | undefined): string | undefined {
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed === '~') {
+    return homeDir ? stripTrailingSeparators(resolve(homeDir)) : undefined
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return homeDir ? stripTrailingSeparators(resolve(join(homeDir, trimmed.slice(2)))) : undefined
+  }
+  return stripTrailingSeparators(resolve(trimmed))
+}
+
+/**
+ * Resolve the DeepSeek Harness home directory matching `@deepseek-ai/dsh-home-paths` semantics:
+ * - If `DSH_HOME` is set and non-empty after trimming, expand leading `~`, `~/`, or `~\`
+ *   against resolved `USERPROFILE` (falling back to `os.homedir()` only when `options.env === undefined`)
+ *   and resolve it to an absolute path.
+ * - Otherwise default to `<USERPROFILE>\.dsh`.
+ */
+export function resolveDshHome(options: ResolveDshHomeOptions = {}): string | undefined {
+  const env = options.env ?? process.env
+  const fallbackEnv = options.fallbackEnv
+  const userProfileRaw = resolveUserProfile(env, fallbackEnv, options.env === undefined)
+
+  const dshHomeRaw = lookupEnv(env, fallbackEnv, 'DSH_HOME')
+  if (dshHomeRaw !== undefined) {
+    return expandHomePath(dshHomeRaw, userProfileRaw)
+  }
+
+  if (userProfileRaw !== undefined) {
+    return stripTrailingSeparators(resolve(join(userProfileRaw, '.dsh')))
+  }
+
+  return undefined
+}
+
+interface SafeRuntimeFilter {
+  readonly readIsolation: ReadIsolation
+  readonly userProfileNormalized: string | undefined
+  readonly dshHomeNormalized: string | undefined
+}
+
+function addSafeRuntimeDirectory(
+  target: string[],
+  candidate: string | undefined,
+  filter: SafeRuntimeFilter,
+): void {
+  if (!candidate || candidate.trim().length === 0) return
+  const resolved = stripTrailingSeparators(resolve(candidate))
+  if (isVolumeRoot(resolved) || !isExistingDirectory(resolved)) return
+
+  let physical: string | undefined
+  try {
+    physical = stripTrailingSeparators(realpathSync.native(resolved))
+  } catch {
+    physical = undefined
+  }
+  if (physical !== undefined && (isVolumeRoot(physical) || !isExistingDirectory(physical))) {
+    return
+  }
+
+  const resolvedLower = resolved.toLowerCase()
+  const physicalLower = physical?.toLowerCase()
+
+  if (filter.readIsolation === 'strict' && filter.userProfileNormalized !== undefined) {
+    if (
+      resolvedLower === filter.userProfileNormalized
+      || physicalLower === filter.userProfileNormalized
+    ) {
+      return
+    }
+  }
+
+  if (filter.dshHomeNormalized !== undefined) {
+    if (
+      resolvedLower === filter.dshHomeNormalized
+      || physicalLower === filter.dshHomeNormalized
+    ) {
+      return
+    }
+  }
+
+  addDirectoryWithRealTarget(target, resolved)
+}
+
+/**
+ * Collect existing, safe DeepSeek Harness primary runtime directories for read-only access:
+ * - Installed runtime directory: `<DSH_HOME>\dsh-runtimes\dsh-primary-runtime` (or `installedRuntimePath`)
+ * - In-place SDK runtime directory: `DSH_PRIMARY_RUNTIME`
+ *
+ * Filters out non-existent paths, non-directories, volume roots, `<DSH_HOME>` itself,
+ * and (under `strict` mode) `%USERPROFILE%`.
+ */
+export function collectDshRuntimeReadOnlyPaths(options: CollectDshRuntimeOptions): string[] {
+  const env = options.env ?? process.env
+  const fallbackEnv = options.fallbackEnv
+  const userProfileRaw = resolveUserProfile(env, fallbackEnv, options.env === undefined)
+  const userProfileNormalized =
+    userProfileRaw && existsSync(userProfileRaw)
+      ? normalizeWinPath(userProfileRaw).toLowerCase()
+      : undefined
+
+  const dshHomeResolved = resolveDshHome({
+    env: options.env,
+    fallbackEnv: options.fallbackEnv,
+  })
+  const dshHomeNormalized = dshHomeResolved
+    ? normalizeWinPath(dshHomeResolved).toLowerCase()
+    : undefined
+
+  const filter: SafeRuntimeFilter = {
+    readIsolation: options.readIsolation,
+    userProfileNormalized,
+    dshHomeNormalized,
+  }
+
+  const collected: string[] = []
+
+  const installedCandidate =
+    options.installedRuntimePath !== undefined && options.installedRuntimePath.trim().length > 0
+      ? expandHomePath(options.installedRuntimePath, userProfileRaw)
+      : dshHomeResolved !== undefined
+        ? join(dshHomeResolved, DSH_RUNTIMES_DIR, DSH_PRIMARY_RUNTIME_DIR)
+        : undefined
+  addSafeRuntimeDirectory(collected, installedCandidate, filter)
+
+  const inPlaceRaw = lookupEnv(env, fallbackEnv, 'DSH_PRIMARY_RUNTIME')
+  if (inPlaceRaw !== undefined) {
+    const inPlaceCandidate = expandHomePath(inPlaceRaw, userProfileRaw)
+    addSafeRuntimeDirectory(collected, inPlaceCandidate, filter)
+  }
+
+  return dedupePathsCaseInsensitive(collected)
+}
+
 /**
  * Collect default read-only host paths for PSEC confinement:
  * - Windows system directories (`SystemRoot`, `ProgramFiles`, `ProgramFiles(x86)`, `ProgramData`)
  * - `argv0` executable directory and its symlink/junction real target directory
  * - Existing directories in `PATH` (and their symlink/junction real targets), excluding volume roots
  *   and (under `strict` mode) `%USERPROFILE%` itself
+ * - Existing DeepSeek Harness primary runtime directories (`<DSH_HOME>\dsh-runtimes\dsh-primary-runtime`
+ *   and `DSH_PRIMARY_RUNTIME`, plus any host-resolved `runtimeReadOnlyPaths`), excluding volume roots,
+ *   `<DSH_HOME>` itself, and (under `strict` mode) `%USERPROFILE%`
  * - `%USERPROFILE%` only when `readIsolation === 'host-read'`
  * - User-configured `extraReadOnlyPaths`
  */
@@ -202,15 +374,7 @@ export function collectDefaultReadOnlyPaths(
   const fallbackEnv = options.fallbackEnv
   const collected: string[] = []
 
-  let userProfileRaw = lookupEnv(env, fallbackEnv, 'USERPROFILE')
-  if (!userProfileRaw && options.env === undefined) {
-    try {
-      const home = homedir().trim()
-      if (home.length > 0) userProfileRaw = home
-    } catch {
-      // Ignore if homedir cannot be resolved.
-    }
-  }
+  const userProfileRaw = resolveUserProfile(env, fallbackEnv, options.env === undefined)
   const userProfileNormalized =
     userProfileRaw && userProfileRaw.length > 0 && existsSync(userProfileRaw)
       ? normalizeWinPath(userProfileRaw).toLowerCase()
@@ -254,12 +418,38 @@ export function collectDefaultReadOnlyPaths(
     addDirectoryWithRealTarget(collected, resolved)
   }
 
-  // 4. Optional %USERPROFILE% in host-read mode
+  // 4. DeepSeek Harness primary runtime directories (installed under <DSH_HOME> or DSH_PRIMARY_RUNTIME,
+  //    plus any host-resolved runtimeReadOnlyPaths forwarded via RunnerSpec)
+  for (const runtimeDir of collectDshRuntimeReadOnlyPaths({
+    readIsolation: options.readIsolation,
+    env: options.env,
+    fallbackEnv: options.fallbackEnv,
+  })) {
+    collected.push(runtimeDir)
+  }
+  if (options.runtimeReadOnlyPaths && options.runtimeReadOnlyPaths.length > 0) {
+    const dshHomeResolved = resolveDshHome({
+      env: options.env,
+      fallbackEnv: options.fallbackEnv,
+    })
+    const runtimeFilter: SafeRuntimeFilter = {
+      readIsolation: options.readIsolation,
+      userProfileNormalized,
+      dshHomeNormalized: dshHomeResolved
+        ? normalizeWinPath(dshHomeResolved).toLowerCase()
+        : undefined,
+    }
+    for (const runtimePath of options.runtimeReadOnlyPaths) {
+      addSafeRuntimeDirectory(collected, runtimePath, runtimeFilter)
+    }
+  }
+
+  // 5. Optional %USERPROFILE% in host-read mode
   if (options.readIsolation === 'host-read' && userProfileRaw && userProfileRaw.length > 0) {
     addDirectoryWithRealTarget(collected, userProfileRaw)
   }
 
-  // 5. User-configured extraReadOnlyPaths
+  // 6. User-configured extraReadOnlyPaths
   for (const extra of options.extraReadOnlyPaths ?? []) {
     if (extra.trim().length === 0) continue
     const normalized = normalizeWinPath(extra)

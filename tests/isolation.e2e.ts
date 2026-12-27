@@ -580,4 +580,105 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it('auto-allows DeepSeek Harness primary runtime read/execute under strict mode while blocking writes and sibling DSH_HOME secrets', () => {
+    const workspace = makeTempDir('psec-e2e-dshrt-ws-')
+    // Place temporary DSH_HOME under %USERPROFILE% so strict mode blocks both %USERPROFILE% and <DSH_HOME>
+    const tempDshHome = mkdtempSync(join(homedir(), '.dsh-psec-runtime-test-'))
+    cleanupPaths.push(tempDshHome)
+
+    const credentialsFile = join(tempDshHome, '.credentials.yaml')
+    writeFileSync(credentialsFile, 'api_key: top-secret-dsh-credential\n', 'utf8')
+
+    const runtimeDir = join(tempDshHome, 'dsh-runtimes', 'dsh-primary-runtime')
+    const binDir = join(runtimeDir, 'dependencies', 'tool')
+    mkdirSync(binDir, { recursive: true })
+
+    const runtimeMarker = join(runtimeDir, 'runtime-version.txt')
+    writeFileSync(runtimeMarker, 'dsh-primary-runtime-v1', 'utf8')
+
+    const runtimeCmd = join(binDir, 'hello-runtime.cmd')
+    writeFileSync(runtimeCmd, '@echo off\r\necho runtime-exec-ok\r\n', 'utf8')
+
+    const spec = baseSpec(workspace, {
+      mode: 'workspace-write',
+      readIsolation: 'strict',
+    })
+    const envWithDshHome: NodeJS.ProcessEnv = {
+      ...process.env,
+      DSH_HOME: tempDshHome,
+    }
+
+    // 1. Confined pwsh.exe can read files and execute commands inside <DSH_HOME>\dsh-runtimes\dsh-primary-runtime
+    const readAndExec = runConfined(
+      spec,
+      'pwsh.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        [
+          "$ErrorActionPreference = 'Stop'",
+          `$v = (Get-Content -LiteralPath '${runtimeMarker.replace(/'/g, "''")}' -Raw).Trim()`,
+          `$out = (& '${runtimeCmd.replace(/'/g, "''")}') -join ''`,
+          'Write-Output "$v|$($out.Trim())"',
+        ].join('; '),
+      ],
+      { env: envWithDshHome },
+    )
+    expect(readAndExec.stderr).toBe('')
+    expect(readAndExec.status).toBe(0)
+    expect(readAndExec.stdout.trim()).toBe('dsh-primary-runtime-v1|runtime-exec-ok')
+
+    // 2. Confined process CANNOT write into <DSH_HOME>\dsh-runtimes\dsh-primary-runtime
+    const tamperFile = join(runtimeDir, 'tamper.txt')
+    const writeAttempt = runConfined(
+      spec,
+      process.execPath,
+      ['-e', `require('node:fs').writeFileSync(${JSON.stringify(tamperFile)}, 'blocked')`],
+      { env: envWithDshHome },
+    )
+    expect(writeAttempt.status).not.toBe(0)
+    expect(existsSync(tamperFile)).toBe(false)
+
+    // 3. Confined process CANNOT read <DSH_HOME>\.credentials.yaml
+    const secretReadAttempt = runConfined(
+      spec,
+      process.execPath,
+      ['-e', `console.log(require('node:fs').readFileSync(${JSON.stringify(credentialsFile)}, 'utf8'))`],
+      { env: envWithDshHome },
+    )
+    expect(secretReadAttempt.status).not.toBe(0)
+    expect(secretReadAttempt.stdout).not.toContain('top-secret-dsh-credential')
+
+    // 4. Forwarded runtimeReadOnlyPaths (host-resolved via confine()) still allows read/exec when
+    //    child env strips DSH_HOME, while blocking writes and .credentials.yaml
+    const strippedEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete strippedEnv.DSH_HOME
+    delete strippedEnv.DSH_PRIMARY_RUNTIME
+    const forwardedSpec = baseSpec(workspace, {
+      mode: 'workspace-write',
+      readIsolation: 'strict',
+      runtimeReadOnlyPaths: [runtimeDir],
+    })
+    const forwardedExec = runConfined(
+      forwardedSpec,
+      'pwsh.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        [
+          "$ErrorActionPreference = 'Stop'",
+          `$v = (Get-Content -LiteralPath '${runtimeMarker.replace(/'/g, "''")}' -Raw).Trim()`,
+          `$out = (& '${runtimeCmd.replace(/'/g, "''")}') -join ''`,
+          'Write-Output "$v|$($out.Trim())"',
+        ].join('; '),
+      ],
+      { env: strippedEnv },
+    )
+    expect(forwardedExec.stderr).toBe('')
+    expect(forwardedExec.status).toBe(0)
+    expect(forwardedExec.stdout.trim()).toBe('dsh-primary-runtime-v1|runtime-exec-ok')
+  })
 })

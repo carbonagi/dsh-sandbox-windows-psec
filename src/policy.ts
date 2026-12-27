@@ -24,6 +24,7 @@ export interface RunnerSpec extends WindowsPsecPolicyConfig {
   readonly workspaceRoot: string
   readonly additionalWritableRoots: readonly string[]
   readonly sessionTempDir?: string
+  readonly runtimeReadOnlyPaths?: readonly string[]
 }
 
 export const DEFAULT_NETWORK_CAPABILITIES = [
@@ -74,6 +75,10 @@ export function decodeRunnerSpec(encoded: string): RunnerSpec {
   const additionalWritableRoots = toStringArray(record.additionalWritableRoots ?? [], 'additionalWritableRoots')
   const extraReadOnlyPaths = toStringArray(record.extraReadOnlyPaths ?? [], 'extraReadOnlyPaths')
   const deniedPaths = toStringArray(record.deniedPaths ?? [], 'deniedPaths')
+  const runtimeReadOnlyPaths =
+    record.runtimeReadOnlyPaths === undefined
+      ? undefined
+      : toStringArray(record.runtimeReadOnlyPaths, 'runtimeReadOnlyPaths')
 
   if (typeof record.uiRestrictions !== 'number' || !Number.isInteger(record.uiRestrictions) || record.uiRestrictions < 0) {
     throw new Error(`invalid uiRestrictions: ${String(record.uiRestrictions)}`)
@@ -90,6 +95,7 @@ export function decodeRunnerSpec(encoded: string): RunnerSpec {
     workspaceRoot: record.workspaceRoot,
     additionalWritableRoots,
     ...(record.sessionTempDir === undefined ? {} : { sessionTempDir: record.sessionTempDir }),
+    ...(runtimeReadOnlyPaths === undefined ? {} : { runtimeReadOnlyPaths }),
     readIsolation,
     networkAccess,
     extraReadOnlyPaths,
@@ -111,6 +117,7 @@ export function buildPsecSpecInput(
   const defaultReadOnly = collectDefaultReadOnlyPaths(argv0, {
     readIsolation: spec.readIsolation,
     extraReadOnlyPaths: spec.extraReadOnlyPaths,
+    runtimeReadOnlyPaths: spec.runtimeReadOnlyPaths,
     env,
     fallbackEnv,
   })
