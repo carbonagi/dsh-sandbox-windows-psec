@@ -15,7 +15,7 @@ Windows 11 native **Process Security Environment (PSEC)** sandbox plugin for [De
 
 - Windows 11 (with native PSEC support)
 - Node.js >= 22.13.0
-- DeepSeek Harness (`dsh`) >= `0.4.0-alpha.1`
+- DeepSeek Harness (`dsh`) >= `0.4.0-rc.1`
 - Building from source: Visual Studio Build Tools (MSVC C++23), CMake >= 3.20
 
 ## Installation in DeepSeek Harness
