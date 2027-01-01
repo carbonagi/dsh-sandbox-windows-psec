@@ -1,17 +1,16 @@
 import type { PsecCapabilities, PsecSpecInput } from './native.js'
 import {
-  collectDefaultReadOnlyPaths,
+  collectHostReadOnlyPaths,
   dedupePathsCaseInsensitive,
   normalizeWinPath,
+  subtractPathTreesCaseInsensitive,
   subtractPathsCaseInsensitive,
-  type ReadIsolation,
 } from './paths.js'
 
 export type NetworkAccess = 'allow' | 'deny'
 export type ConfinedMode = 'read-only' | 'workspace-write'
 
 export interface WindowsPsecPolicyConfig {
-  readonly readIsolation: ReadIsolation
   readonly networkAccess: NetworkAccess
   readonly extraReadOnlyPaths: readonly string[]
   readonly deniedPaths: readonly string[]
@@ -24,7 +23,6 @@ export interface RunnerSpec extends WindowsPsecPolicyConfig {
   readonly workspaceRoot: string
   readonly additionalWritableRoots: readonly string[]
   readonly sessionTempDir?: string
-  readonly runtimeReadOnlyPaths?: readonly string[]
 }
 
 export const DEFAULT_NETWORK_CAPABILITIES = [
@@ -58,10 +56,6 @@ export function decodeRunnerSpec(encoded: string): RunnerSpec {
   if (typeof record.workspaceRoot !== 'string' || record.workspaceRoot.trim().length === 0) {
     throw new Error('missing workspaceRoot in runner spec')
   }
-  const readIsolation = record.readIsolation
-  if (readIsolation !== 'strict' && readIsolation !== 'host-read') {
-    throw new Error(`unknown readIsolation: ${String(readIsolation)}`)
-  }
   const networkAccess = record.networkAccess
   if (networkAccess !== 'allow' && networkAccess !== 'deny') {
     throw new Error(`unknown networkAccess: ${String(networkAccess)}`)
@@ -75,10 +69,6 @@ export function decodeRunnerSpec(encoded: string): RunnerSpec {
   const additionalWritableRoots = toStringArray(record.additionalWritableRoots ?? [], 'additionalWritableRoots')
   const extraReadOnlyPaths = toStringArray(record.extraReadOnlyPaths ?? [], 'extraReadOnlyPaths')
   const deniedPaths = toStringArray(record.deniedPaths ?? [], 'deniedPaths')
-  const runtimeReadOnlyPaths =
-    record.runtimeReadOnlyPaths === undefined
-      ? undefined
-      : toStringArray(record.runtimeReadOnlyPaths, 'runtimeReadOnlyPaths')
 
   if (typeof record.uiRestrictions !== 'number' || !Number.isInteger(record.uiRestrictions) || record.uiRestrictions < 0) {
     throw new Error(`invalid uiRestrictions: ${String(record.uiRestrictions)}`)
@@ -95,8 +85,6 @@ export function decodeRunnerSpec(encoded: string): RunnerSpec {
     workspaceRoot: record.workspaceRoot,
     additionalWritableRoots,
     ...(record.sessionTempDir === undefined ? {} : { sessionTempDir: record.sessionTempDir }),
-    ...(runtimeReadOnlyPaths === undefined ? {} : { runtimeReadOnlyPaths }),
-    readIsolation,
     networkAccess,
     extraReadOnlyPaths,
     deniedPaths,
@@ -107,19 +95,17 @@ export function decodeRunnerSpec(encoded: string): RunnerSpec {
 
 export function buildPsecSpecInput(
   spec: RunnerSpec,
-  argv0: string,
   effectiveTempDir: string | undefined,
   hostCaps: PsecCapabilities,
-  env?: NodeJS.ProcessEnv,
-  fallbackEnv?: NodeJS.ProcessEnv,
+  readyDriveRoots: readonly string[],
 ): PsecSpecInput {
   const normalizedWorkspace = normalizeWinPath(spec.workspaceRoot)
-  const defaultReadOnly = collectDefaultReadOnlyPaths(argv0, {
-    readIsolation: spec.readIsolation,
+  const expandDriveTopLevelDirs = hostCaps.minorVersion < 2
+
+  const hostReadOnly = collectHostReadOnlyPaths({
+    readyDriveRoots,
+    expandDriveTopLevelDirs,
     extraReadOnlyPaths: spec.extraReadOnlyPaths,
-    runtimeReadOnlyPaths: spec.runtimeReadOnlyPaths,
-    env,
-    fallbackEnv,
   })
 
   let fsReadWrite: string[] = []
@@ -127,7 +113,7 @@ export function buildPsecSpecInput(
 
   if (spec.mode === 'read-only') {
     fsReadWrite = []
-    fsReadOnly = dedupePathsCaseInsensitive([normalizedWorkspace, ...defaultReadOnly])
+    fsReadOnly = dedupePathsCaseInsensitive([...hostReadOnly, normalizedWorkspace])
   } else {
     const writableCandidates = [
       normalizedWorkspace,
@@ -136,7 +122,7 @@ export function buildPsecSpecInput(
     ]
     fsReadWrite = dedupePathsCaseInsensitive(writableCandidates)
     // PSEC downgrades a path present in BOTH fs_read_write and fs_read_only to read-only.
-    fsReadOnly = subtractPathsCaseInsensitive(defaultReadOnly, fsReadWrite)
+    fsReadOnly = subtractPathsCaseInsensitive(hostReadOnly, fsReadWrite)
   }
 
   const fsDeny = dedupePathsCaseInsensitive(spec.deniedPaths)
@@ -144,8 +130,19 @@ export function buildPsecSpecInput(
     throw new Error('deniedPaths configured, but host PSEC does not advertise fs_deny support')
   }
   if (fsDeny.length > 0) {
-    fsReadWrite = subtractPathsCaseInsensitive(fsReadWrite, fsDeny)
-    fsReadOnly = subtractPathsCaseInsensitive(fsReadOnly, fsDeny)
+    fsReadWrite = subtractPathTreesCaseInsensitive(fsReadWrite, fsDeny)
+    fsReadOnly = subtractPathTreesCaseInsensitive(fsReadOnly, fsDeny)
+  }
+
+  let fsEnumerate: string[] = []
+  if (expandDriveTopLevelDirs && hostCaps.fsEnumerate && readyDriveRoots.length > 0) {
+    fsEnumerate = dedupePathsCaseInsensitive(readyDriveRoots)
+    if (fsDeny.length > 0) {
+      fsEnumerate = subtractPathTreesCaseInsensitive(fsEnumerate, fsDeny)
+    }
+    if (fsReadWrite.length > 0) {
+      fsEnumerate = subtractPathsCaseInsensitive(fsEnumerate, fsReadWrite)
+    }
   }
 
   const allowNetwork = spec.networkAccess === 'allow'
@@ -158,6 +155,7 @@ export function buildPsecSpecInput(
     fsReadWrite,
     fsReadOnly,
     fsDeny,
+    ...(fsEnumerate.length > 0 ? { fsEnumerate } : {}),
     includeNetworkPolicy: true,
     egressDefault: allowNetwork ? 'allow' : 'deny',
     ...(allowNetwork ? { allowedAppContainerPeer: LOOPBACK_APPCONTAINER_PEER } : {}),

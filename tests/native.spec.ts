@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { getNativeAddon } from '../src/native.js'
-import { collectDefaultReadOnlyPaths } from '../src/paths.js'
+import { collectHostReadOnlyPaths } from '../src/paths.js'
 
 const tempDirs: string[] = []
 
@@ -59,12 +59,18 @@ describe('psec_native addon', () => {
     expect(caps.networkIngress).toBe((caps.supportFlags & 0x8) !== 0)
   })
 
-  it('resolves default host system and profile directories independent of stripped process env', () => {
-    const dirs = native.getDefaultHostDirs()
-    expect(dirs.SystemRoot).toBeTruthy()
-    expect(dirs.ProgramFiles).toBeTruthy()
-    expect(dirs.ProgramData).toBeTruthy()
-    expect(dirs.USERPROFILE).toBeTruthy()
+  it('enumerates ready local drive roots including the system drive', () => {
+    const roots = native.getReadyDriveRoots()
+    expect(roots.length).toBeGreaterThan(0)
+    const seen = new Set<string>()
+    for (const root of roots) {
+      expect(root).toMatch(/^[A-Za-z]:\\$/u)
+      const key = root.toLowerCase()
+      expect(seen.has(key)).toBe(false)
+      seen.add(key)
+    }
+    const systemDrive = `${(process.env.SystemDrive ?? 'C:').replace(/[\\/]+$/u, '')}\\`.toLowerCase()
+    expect(roots.map(r => r.toLowerCase())).toContain(systemDrive)
   })
 
   it('encodes PSEC v1.0 FlatBuffer with exact identifier, vtable slots, and fields', () => {
@@ -160,10 +166,9 @@ describe('psec_native addon', () => {
 
   it('spawns cmd.exe, pwsh.exe, and node.exe in PSEC and preserves 0, nonzero, and 32-bit exit codes', async () => {
     const workspace = makeTempDir('psec-native-ws-')
-    const roPaths = [
-      workspace,
-      ...collectDefaultReadOnlyPaths(process.execPath, { readIsolation: 'strict' }),
-    ]
+    const roPaths = collectHostReadOnlyPaths({
+      readyDriveRoots: native.getReadyDriveRoots(),
+    })
     const spec = {
       capabilities: ['internetClient', 'privateNetworkClientServer', 'networkLoopback'],
       disallowWin32kSystemCalls: false,

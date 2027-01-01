@@ -710,27 +710,77 @@ void IgnoreConsoleCtrlC() {
   }
 }
 
-std::unordered_map<std::string, std::string> GetDefaultHostDirs() {
-  std::unordered_map<std::string, std::string> out;
-  const auto default_entries = ReadDefaultUserEnvironment();
-  static constexpr std::pair<const wchar_t*, const char*> kKeys[] = {
-      {L"SystemRoot", "SystemRoot"},
-      {L"ProgramFiles", "ProgramFiles"},
-      {L"ProgramFiles(x86)", "ProgramFiles(x86)"},
-      {L"ProgramData", "ProgramData"},
-      {L"USERPROFILE", "USERPROFILE"},
-  };
-  for (const auto& [wkey, u8key] : kKeys) {
-    if (auto val = FindEnvValue(default_entries, wkey); val.has_value()) {
-      out.emplace(u8key, WideToUtf8(*val));
+std::vector<std::string> GetReadyDriveRoots() {
+  struct ThreadErrorModeGuard {
+    DWORD old_mode = 0;
+    bool active = false;
+    ThreadErrorModeGuard() noexcept {
+      active = SetThreadErrorMode(
+                   SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+                   &old_mode) != 0;
+    }
+    ~ThreadErrorModeGuard() noexcept {
+      if (active) {
+        SetThreadErrorMode(old_mode, nullptr);
+      }
+    }
+    ThreadErrorModeGuard(const ThreadErrorModeGuard&) = delete;
+    ThreadErrorModeGuard& operator=(const ThreadErrorModeGuard&) = delete;
+  } error_mode_guard;
+
+  const DWORD needed = GetLogicalDriveStringsW(0, nullptr);
+  if (needed == 0) {
+    return {};
+  }
+
+  std::vector<wchar_t> buffer(static_cast<size_t>(needed) + 1, L'\0');
+  DWORD copied = GetLogicalDriveStringsW(needed, buffer.data());
+  if (copied == 0) {
+    return {};
+  }
+  if (copied > needed) {
+    buffer.assign(static_cast<size_t>(copied) + 1, L'\0');
+    copied = GetLogicalDriveStringsW(copied, buffer.data());
+    if (copied == 0 || copied >= buffer.size()) {
+      return {};
     }
   }
-  if (out.find("SystemRoot") == out.end()) {
-    if (auto win_dir = ReadWindowsDirectory(); win_dir.has_value() && !win_dir->empty()) {
-      out.emplace("SystemRoot", WideToUtf8(*win_dir));
+
+  std::vector<std::string> roots;
+  const wchar_t* cursor = buffer.data();
+  const wchar_t* end = buffer.data() + copied;
+  while (cursor < end && *cursor != L'\0') {
+    const std::wstring_view root(cursor);
+    cursor += root.size() + 1;
+
+    const UINT drive_type = GetDriveTypeW(root.data());
+    if (drive_type != DRIVE_FIXED &&
+        drive_type != DRIVE_RAMDISK &&
+        drive_type != DRIVE_REMOVABLE &&
+        drive_type != DRIVE_CDROM) {
+      continue;
     }
+
+    constexpr DWORD kFsNameLen = 64;
+    wchar_t fs_name[kFsNameLen] = {};
+    if (GetVolumeInformationW(
+            root.data(),
+            nullptr,
+            0,
+            nullptr,
+            nullptr,
+            nullptr,
+            fs_name,
+            kFsNameLen) == 0) {
+      continue;
+    }
+    if (fs_name[0] == L'\0') {
+      continue;
+    }
+
+    roots.push_back(WideToUtf8(root));
   }
-  return out;
+  return roots;
 }
 
 constexpr uint32_t kBootstrapStripLocalAppData = 1U << 0;

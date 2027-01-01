@@ -14,13 +14,7 @@ import {
 } from '@deepseek-ai/dsh-sandbox'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import z from '@deepseek-ai/schemastery'
-import {
-  DSH_PRIMARY_RUNTIME_DIR,
-  DSH_RUNTIMES_DIR,
-  collectDshRuntimeReadOnlyPaths,
-  isTempRootInsideWorkspace,
-  type ReadIsolation,
-} from './paths.js'
+import { isTempRootInsideWorkspace } from './paths.js'
 import { encodeRunnerSpec, type NetworkAccess, type RunnerSpec } from './policy.js'
 
 export const RUNNER_SIGNATURE = 'windows-psec-run'
@@ -43,22 +37,21 @@ export const RUNNER_FAILURE_RULES: readonly RunnerFailureRule[] = [
 
 export interface Config {
   /**
-   * Filesystem read isolation policy.
-   * - `strict` (default): only system directories, `argv[0]` & `PATH` toolchain directories,
-   *   DeepSeek Harness primary runtime directories, `workspaceRoot`, and `extraReadOnlyPaths`
-   *   are readable. Blocks sensitive `%USERPROFILE%` paths.
-   * - `host-read`: additionally grants read-only access to `%USERPROFILE%`.
-   */
-  readIsolation?: ReadIsolation
-  /**
    * Network access policy inside the PSEC environment.
    * - `allow` (default): matches official `dsh` sandbox behavior.
    * - `deny`: blocks network egress and omits network capabilities.
    */
   networkAccess?: NetworkAccess
-  /** Additional host paths granted read-only access inside PSEC. */
+  /**
+   * Additional host paths granted read-only access inside PSEC (default `[]`).
+   * All ready local drives are readable by default; use this for UNC shares or mapped network
+   * drives that are not auto-enumerated.
+   */
   extraReadOnlyPaths?: string[]
-  /** Host paths explicitly denied read and write access via PSEC `fs_deny`. */
+  /**
+   * Host paths explicitly denied both read and write access via PSEC `fs_deny` (default `[]`).
+   * Overrides default host-wide read access and workspace write access.
+   */
   deniedPaths?: string[]
   /** Optional `JOB_OBJECT_UILIMIT_*` bitmask passed to PSEC `ui_restrictions` (default `0`). */
   uiRestrictions?: number
@@ -85,7 +78,6 @@ function preparationFailure(step: string, error: unknown): SandboxPreparationErr
 
 export class WindowsPsecSandboxProvider extends SandboxProvider {
   static Config: z<Config> = z.object({
-    readIsolation: z.union([z.const('strict'), z.const('host-read')]).default('strict'),
     networkAccess: z.union([z.const('allow'), z.const('deny')]).default('allow'),
     extraReadOnlyPaths: z.array(z.string()).default([]),
     deniedPaths: z.array(z.string()).default([]),
@@ -95,7 +87,6 @@ export class WindowsPsecSandboxProvider extends SandboxProvider {
 
   internals: WindowsPsecInternals = {}
 
-  private readonly readIsolation: ReadIsolation
   private readonly networkAccess: NetworkAccess
   private readonly extraReadOnlyPaths: readonly string[]
   private readonly deniedPaths: readonly string[]
@@ -105,7 +96,6 @@ export class WindowsPsecSandboxProvider extends SandboxProvider {
 
   constructor(ctx: Context, config: Config = {}) {
     super(ctx)
-    this.readIsolation = config.readIsolation ?? 'strict'
     this.networkAccess = config.networkAccess ?? 'allow'
     this.extraReadOnlyPaths = [...(config.extraReadOnlyPaths ?? [])]
     this.deniedPaths = [...(config.deniedPaths ?? [])]
@@ -156,15 +146,11 @@ export class WindowsPsecSandboxProvider extends SandboxProvider {
       }
     }
 
-    const runtimeReadOnlyPaths = this.resolveHostRuntimeReadOnlyPaths()
-
     const runnerSpec: RunnerSpec = {
       mode: normalizedPolicy.mode,
       workspaceRoot: canonicalWorkspace,
       additionalWritableRoots,
       ...(sessionTempDir === undefined ? {} : { sessionTempDir }),
-      ...(runtimeReadOnlyPaths.length === 0 ? {} : { runtimeReadOnlyPaths }),
-      readIsolation: this.readIsolation,
       networkAccess: this.networkAccess,
       extraReadOnlyPaths: this.extraReadOnlyPaths,
       deniedPaths: this.deniedPaths,
@@ -181,29 +167,6 @@ export class WindowsPsecSandboxProvider extends SandboxProvider {
       denialSignatures: DENIAL_SIGNATURES,
       runnerFailureRules: RUNNER_FAILURE_RULES,
     }
-  }
-
-  private resolveHostRuntimeReadOnlyPaths(): string[] {
-    let installedRuntimePath: string | undefined
-    const dshHomePath: unknown = this.ctx.get?.('dshHomePath')
-    if (typeof dshHomePath === 'function') {
-      try {
-        const candidate: unknown = (dshHomePath as (...segments: string[]) => unknown)(
-          DSH_RUNTIMES_DIR,
-          DSH_PRIMARY_RUNTIME_DIR,
-        )
-        if (typeof candidate === 'string' && candidate.trim().length > 0) {
-          installedRuntimePath = candidate
-        }
-      } catch {
-        // Fall back to resolveDshHome() via collectDshRuntimeReadOnlyPaths.
-      }
-    }
-
-    return collectDshRuntimeReadOnlyPaths({
-      readIsolation: this.readIsolation,
-      installedRuntimePath,
-    })
   }
 
   private hostTempRoot(): string {

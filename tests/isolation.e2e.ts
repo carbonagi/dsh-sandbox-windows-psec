@@ -83,12 +83,12 @@ function runConfinedAsync(
     child.once('close', status => resolveRun({ status, stdout, stderr }))
   })
 }
+
 function baseSpec(workspaceRoot: string, overrides: Partial<RunnerSpec> = {}): RunnerSpec {
   return {
     mode: 'read-only',
     workspaceRoot,
     additionalWritableRoots: [],
-    readIsolation: 'strict',
     networkAccess: 'allow',
     extraReadOnlyPaths: [],
     deniedPaths: [],
@@ -212,36 +212,95 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     }
   })
 
-  it('enforces strict read isolation by default and allows user-profile reads when switched to host-read', () => {
-    const workspace = makeTempDir('psec-e2e-readiso-ws-')
-    const sensitiveDir = mkdtempSync(join(homedir(), '.dsh-psec-secret-test-'))
-    cleanupPaths.push(sensitiveDir)
-    const sensitiveFile = join(sensitiveDir, 'secret.txt')
-    writeFileSync(sensitiveFile, 'top-secret-user-profile-data', 'utf8')
+  it('aligns with official dsh default host-wide read in both read-only and workspace-write modes while blocking out-of-bounds writes', () => {
+    const workspace = makeTempDir('psec-e2e-hostread-ws-')
+    const siblingDir = makeTempDir('psec-e2e-hostread-sibling-')
+    const siblingFile = join(siblingDir, 'sibling.txt')
+    writeFileSync(siblingFile, 'sibling-readable-ok', 'utf8')
 
-    // Default strict mode blocks reading %USERPROFILE% sibling files
-    const strictSpec = baseSpec(workspace, { mode: 'read-only', readIsolation: 'strict' })
-    const strictRun = runConfined(strictSpec, process.execPath, [
-      '-e',
-      `console.log(require('node:fs').readFileSync(${JSON.stringify(sensitiveFile)}, 'utf8'))`,
-    ])
-    expect(strictRun.status).not.toBe(0)
-    expect(strictRun.stdout).not.toContain('top-secret-user-profile-data')
+    const tempDshHome = mkdtempSync(join(homedir(), '.dsh-psec-hostread-test-'))
+    cleanupPaths.push(tempDshHome)
 
-    // host-read mode allows reading %USERPROFILE% files
-    const hostReadSpec = baseSpec(workspace, { mode: 'read-only', readIsolation: 'host-read' })
-    const hostReadRun = runConfined(hostReadSpec, process.execPath, [
-      '-e',
-      `console.log(require('node:fs').readFileSync(${JSON.stringify(sensitiveFile)}, 'utf8'))`,
-    ])
-    expect(hostReadRun.status).toBe(0)
-    expect(hostReadRun.stdout.trim()).toBe('top-secret-user-profile-data')
+    const profileFile = join(tempDshHome, 'profile-note.txt')
+    writeFileSync(profileFile, 'profile-readable-ok', 'utf8')
+
+    const credentialsFile = join(tempDshHome, '.credentials.yaml')
+    writeFileSync(credentialsFile, 'api_key: aligned-default-read', 'utf8')
+
+    const runtimeDir = join(tempDshHome, 'dsh-runtimes', 'dsh-primary-runtime')
+    const binDir = join(runtimeDir, 'dependencies', 'tool')
+    mkdirSync(binDir, { recursive: true })
+    const runtimeMarker = join(runtimeDir, 'runtime-version.txt')
+    writeFileSync(runtimeMarker, 'dsh-primary-runtime-v1', 'utf8')
+    const runtimeCmd = join(binDir, 'hello-runtime.cmd')
+    writeFileSync(runtimeCmd, '@echo off\r\necho runtime-exec-ok\r\n', 'utf8')
+
+    const systemDriveRoot = `${(process.env.SystemDrive ?? 'C:').replace(/[\\/]+$/u, '')}\\`
+
+    for (const mode of ['read-only', 'workspace-write'] as const) {
+      const spec = baseSpec(workspace, { mode })
+
+      // Read %USERPROFILE%, .credentials.yaml, sibling dir, DSH primary runtime, and list C:\
+      const readProbe = runConfined(spec, process.execPath, [
+        '-e',
+        [
+          "const fs = require('node:fs');",
+          `const rootEntries = fs.readdirSync(${JSON.stringify(systemDriveRoot)});`,
+          `const profile = fs.readFileSync(${JSON.stringify(profileFile)}, 'utf8').trim();`,
+          `const creds = fs.readFileSync(${JSON.stringify(credentialsFile)}, 'utf8').trim();`,
+          `const sibling = fs.readFileSync(${JSON.stringify(siblingFile)}, 'utf8').trim();`,
+          `const rt = fs.readFileSync(${JSON.stringify(runtimeMarker)}, 'utf8').trim();`,
+          'console.log(JSON.stringify({ rootCount: rootEntries.length, profile, creds, sibling, rt }));',
+        ].join(' '),
+      ])
+      expect(readProbe.stderr).toBe('')
+      expect(readProbe.status).toBe(0)
+      const parsed = JSON.parse(readProbe.stdout.trim()) as {
+        rootCount: number
+        profile: string
+        creds: string
+        sibling: string
+        rt: string
+      }
+      expect(parsed.rootCount).toBeGreaterThan(0)
+      expect(parsed.profile).toBe('profile-readable-ok')
+      expect(parsed.creds).toBe('api_key: aligned-default-read')
+      expect(parsed.sibling).toBe('sibling-readable-ok')
+      expect(parsed.rt).toBe('dsh-primary-runtime-v1')
+
+      // Execute command inside DSH primary runtime without any special runtime whitelist
+      const runtimeExec = runConfined(spec, 'pwsh.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$ErrorActionPreference = 'Stop'; (& '${runtimeCmd.replace(/'/g, "''")}') -join ''`,
+      ])
+      expect(runtimeExec.stderr).toBe('')
+      expect(runtimeExec.status).toBe(0)
+      expect(runtimeExec.stdout.trim()).toBe('runtime-exec-ok')
+
+      // Out-of-bounds writes to %USERPROFILE%, runtime dir, and sibling dir are denied in both modes
+      for (const writeTarget of [
+        join(tempDshHome, `blocked-${mode}.txt`),
+        join(runtimeDir, `tamper-${mode}.txt`),
+        join(siblingDir, `blocked-${mode}.txt`),
+      ]) {
+        const writeAttempt = runConfined(spec, process.execPath, [
+          '-e',
+          `require('node:fs').writeFileSync(${JSON.stringify(writeTarget)}, 'blocked')`,
+        ])
+        expect(writeAttempt.status).not.toBe(0)
+        expect(existsSync(writeTarget)).toBe(false)
+      }
+    }
   })
 
-  it('performs zero NTFS DACL mutations on workspace and additional writable roots', () => {
+  it('performs zero NTFS DACL mutations on C:\\, workspace, and additional writable roots', () => {
+    const systemDriveRoot = `${(process.env.SystemDrive ?? 'C:').replace(/[\\/]+$/u, '')}\\`
     const workspace = makeTempDir('psec-e2e-dacl-ws-')
     const extraWritable = makeTempDir('psec-e2e-dacl-extra-')
 
+    const sddlBeforeRoot = getSddl(systemDriveRoot)
     const sddlBeforeWs = getSddl(workspace)
     const sddlBeforeExtra = getSddl(extraWritable)
 
@@ -255,42 +314,53 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     ])
     expect(run.status).toBe(0)
 
+    expect(getSddl(systemDriveRoot)).toBe(sddlBeforeRoot)
     expect(getSddl(workspace)).toBe(sddlBeforeWs)
     expect(getSddl(extraWritable)).toBe(sddlBeforeExtra)
   })
 
-  it('blocks reading and writing paths listed in deniedPaths (fs_deny)', () => {
+  it('blocks reading and writing paths listed in deniedPaths (fs_deny) inside workspace and inside %USERPROFILE%', () => {
     const workspace = makeTempDir('psec-e2e-deny-ws-')
-    const deniedDir = join(workspace, 'forbidden')
-    mkdirSync(deniedDir)
-    const secretFile = join(deniedDir, 'credentials.json')
-    writeFileSync(secretFile, '{"token":"secret"}', 'utf8')
+    const deniedWsDir = join(workspace, 'forbidden')
+    mkdirSync(deniedWsDir)
+    const wsSecretFile = join(deniedWsDir, 'credentials.json')
+    writeFileSync(wsSecretFile, '{"token":"ws-secret"}', 'utf8')
+
+    const deniedProfileDir = mkdtempSync(join(homedir(), '.dsh-psec-deny-profile-'))
+    cleanupPaths.push(deniedProfileDir)
+    const profileSecretFile = join(deniedProfileDir, 'id_ed25519')
+    writeFileSync(profileSecretFile, 'PRIVATE-KEY-MATERIAL', 'utf8')
 
     const spec = baseSpec(workspace, {
       mode: 'workspace-write',
-      deniedPaths: [deniedDir],
+      deniedPaths: [deniedWsDir, deniedProfileDir],
     })
 
-    const readAttempt = runConfined(spec, process.execPath, [
-      '-e',
-      `console.log(require('node:fs').readFileSync(${JSON.stringify(secretFile)}, 'utf8'))`,
-    ])
-    expect(readAttempt.status).not.toBe(0)
-    expect(readAttempt.stdout).not.toContain('secret')
+    for (const [secretFile, marker, writeTarget] of [
+      [wsSecretFile, 'ws-secret', join(deniedWsDir, 'new.txt')],
+      [profileSecretFile, 'PRIVATE-KEY-MATERIAL', join(deniedProfileDir, 'new.txt')],
+    ] as const) {
+      const readAttempt = runConfined(spec, process.execPath, [
+        '-e',
+        `console.log(require('node:fs').readFileSync(${JSON.stringify(secretFile)}, 'utf8'))`,
+      ])
+      expect(readAttempt.status).not.toBe(0)
+      expect(readAttempt.stdout).not.toContain(marker)
 
-    const writeAttempt = runConfined(spec, process.execPath, [
-      '-e',
-      `require('node:fs').writeFileSync(${JSON.stringify(join(deniedDir, 'new.txt'))}, 'nope')`,
-    ])
-    expect(writeAttempt.status).not.toBe(0)
-    expect(existsSync(join(deniedDir, 'new.txt'))).toBe(false)
+      const writeAttempt = runConfined(spec, process.execPath, [
+        '-e',
+        `require('node:fs').writeFileSync(${JSON.stringify(writeTarget)}, 'nope')`,
+      ])
+      expect(writeAttempt.status).not.toBe(0)
+      expect(existsSync(writeTarget)).toBe(false)
+    }
   })
 
-  it('blocks junction / reparse-point escape from workspace to unauthorized host directory', () => {
+  it('allows reading through a workspace junction pointing outside (matching official dsh) while blocking writes', () => {
     const workspace = makeTempDir('psec-e2e-junc-ws-')
     const outsideTarget = makeTempDir('psec-e2e-junc-out-')
-    const outsideSecret = join(outsideTarget, 'outside.txt')
-    writeFileSync(outsideSecret, 'outside-secret', 'utf8')
+    const outsideFile = join(outsideTarget, 'outside.txt')
+    writeFileSync(outsideFile, 'outside-readable', 'utf8')
 
     const junctionPath = join(workspace, 'escape-junction')
     const mklink = spawnSync('cmd.exe', ['/c', 'mklink', '/J', junctionPath, outsideTarget], {
@@ -298,20 +368,27 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     })
     expect(mklink.status).toBe(0)
 
-    const spec = baseSpec(workspace, { mode: 'workspace-write', readIsolation: 'strict' })
+    const spec = baseSpec(workspace, { mode: 'workspace-write' })
 
-    const readEscape = runConfined(spec, process.execPath, [
+    // Reading through the junction succeeds under default host-wide read
+    const readThroughJunction = runConfined(spec, process.execPath, [
       '-e',
       `console.log(require('node:fs').readFileSync(${JSON.stringify(join(junctionPath, 'outside.txt'))}, 'utf8'))`,
     ])
-    expect(readEscape.status).not.toBe(0)
-    expect(readEscape.stdout).not.toContain('outside-secret')
+    expect(readThroughJunction.status).toBe(0)
+    expect(readThroughJunction.stdout.trim()).toBe('outside-readable')
 
+    // Writing through the junction to the outside target is blocked by PSEC
     const writeEscape = runConfined(spec, process.execPath, [
       '-e',
-      `require('node:fs').writeFileSync(${JSON.stringify(join(junctionPath, 'pwn.txt'))}, 'escaped')`,
+      [
+        "const fs = require('node:fs');",
+        `try { fs.writeFileSync(${JSON.stringify(join(junctionPath, 'pwn.txt'))}, 'escaped'); process.exit(0); }`,
+        "catch (err) { console.error(err.code || err.message); process.exit(1); }",
+      ].join(' '),
     ])
     expect(writeEscape.status).not.toBe(0)
+    expect(writeEscape.stderr).toMatch(/EPERM|EACCES/u)
     expect(existsSync(join(outsideTarget, 'pwn.txt'))).toBe(false)
   })
 
@@ -430,10 +507,10 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
 
   it('launches cleanly under PTC-style stripped env (missing LOCALAPPDATA, USERPROFILE, ProgramFiles, SystemRoot) with valid TEMP and FD 7 control pipe', async () => {
     const workspace = makeTempDir('psec-e2e-ptc-env-ws-')
-    const sensitiveDir = mkdtempSync(join(homedir(), '.dsh-psec-ptc-secret-'))
-    cleanupPaths.push(sensitiveDir)
-    const sensitiveFile = join(sensitiveDir, 'secret.txt')
-    writeFileSync(sensitiveFile, 'ptc-profile-secret', 'utf8')
+    const profileDir = mkdtempSync(join(homedir(), '.dsh-psec-ptc-profile-'))
+    cleanupPaths.push(profileDir)
+    const profileFile = join(profileDir, 'info.txt')
+    writeFileSync(profileFile, 'ptc-profile-readable', 'utf8')
 
     // Match @deepseek-ai/dsh-ptc-runtime-node STARTUP_ENVIRONMENT_NAMES (no LOCALAPPDATA, USERPROFILE, ProgramFiles, etc.)
     const ptcStartupNames = new Set(['PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP'])
@@ -445,10 +522,10 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     }
 
     // 1. Direct workspace-write run with stripped env: TEMP must be an absolute writable directory,
-    //    ProgramFiles must still be readable via OS fallback, and strict mode must still block %USERPROFILE%.
-    const strictWwSpec = baseSpec(workspace, { mode: 'workspace-write', readIsolation: 'strict' })
+    //    and ProgramFiles + %USERPROFILE% are readable under default host-wide read while outside writes fail.
+    const wwSpec = baseSpec(workspace, { mode: 'workspace-write' })
     const directProbe = runConfined(
-      strictWwSpec,
+      wwSpec,
       process.execPath,
       [
         '-e',
@@ -459,9 +536,10 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
           "if (!temp || !/^[a-zA-Z]:\\\\/.test(temp)) throw new Error('invalid TEMP: ' + temp);",
           "const probeFile = path.join(temp, 'ptc-temp-probe.txt');",
           "fs.writeFileSync(probeFile, 'ok');",
-          `let secretRead = false; try { fs.readFileSync(${JSON.stringify(sensitiveFile)}, 'utf8'); secretRead = true; } catch {}`,
+          `const profileContent = fs.readFileSync(${JSON.stringify(profileFile)}, 'utf8').trim();`,
           `const pfExists = fs.existsSync(${JSON.stringify(process.env.ProgramFiles ?? 'C:\\Program Files')});`,
-          'console.log(JSON.stringify({ temp, secretRead, pfExists }));',
+          `let outsideWrite = false; try { fs.writeFileSync(${JSON.stringify(join(profileDir, 'nope.txt'))}, 'x'); outsideWrite = true; } catch {}`,
+          'console.log(JSON.stringify({ temp, profileContent, pfExists, outsideWrite }));',
         ].join(' '),
       ],
       { env: strippedEnv },
@@ -470,24 +548,15 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     expect(directProbe.status).toBe(0)
     const directInfo = JSON.parse(directProbe.stdout.trim()) as {
       temp: string
-      secretRead: boolean
+      profileContent: string
       pfExists: boolean
+      outsideWrite: boolean
     }
-    expect(directInfo.secretRead).toBe(false)
+    expect(directInfo.profileContent).toBe('ptc-profile-readable')
     expect(directInfo.pfExists).toBe(true)
+    expect(directInfo.outsideWrite).toBe(false)
 
-    // 2. host-read mode still resolves %USERPROFILE% even when USERPROFILE is stripped from env
-    const hostReadSpec = baseSpec(workspace, { mode: 'read-only', readIsolation: 'host-read' })
-    const hostReadProbe = runConfined(
-      hostReadSpec,
-      process.execPath,
-      ['-e', `console.log(require('node:fs').readFileSync(${JSON.stringify(sensitiveFile)}, 'utf8'))`],
-      { env: strippedEnv },
-    )
-    expect(hostReadProbe.status).toBe(0)
-    expect(hostReadProbe.stdout.trim()).toBe('ptc-profile-secret')
-
-    // 3. Even when both SYSTEMROOT and LOCALAPPDATA are omitted, GetWindowsDirectoryW + default env fallback succeeds
+    // 2. Even when both SYSTEMROOT and LOCALAPPDATA are omitted, GetWindowsDirectoryW + default env fallback succeeds
     const minimalEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       PATHEXT: process.env.PATHEXT,
@@ -502,9 +571,9 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     expect(minimalProbe.status).toBe(0)
     expect(minimalProbe.stdout.trim()).toBe('minimal-ok')
 
-    // 4. FD 7 control pipe (PTC mode) under stripped env: trampoline strips synthesized LOCALAPPDATA
+    // 3. FD 7 control pipe (PTC mode) under stripped env: trampoline strips synthesized LOCALAPPDATA
     //    from the target child while preserving a valid writable TEMP and working duplex pipe.
-    const encodedWw = encodeRunnerSpec(strictWwSpec)
+    const encodedWw = encodeRunnerSpec(wwSpec)
     const ptcChildScript = `
       const { openInheritedControlChannel } = await import('@deepseek-ai/dsh-subprocess/control');
       const { writeFileSync } = await import('node:fs');
@@ -579,106 +648,5 @@ describe('Windows 11 PSEC end-to-end isolation', () => {
     } finally {
       await ctx.fiber.dispose()
     }
-  })
-
-  it('auto-allows DeepSeek Harness primary runtime read/execute under strict mode while blocking writes and sibling DSH_HOME secrets', () => {
-    const workspace = makeTempDir('psec-e2e-dshrt-ws-')
-    // Place temporary DSH_HOME under %USERPROFILE% so strict mode blocks both %USERPROFILE% and <DSH_HOME>
-    const tempDshHome = mkdtempSync(join(homedir(), '.dsh-psec-runtime-test-'))
-    cleanupPaths.push(tempDshHome)
-
-    const credentialsFile = join(tempDshHome, '.credentials.yaml')
-    writeFileSync(credentialsFile, 'api_key: top-secret-dsh-credential\n', 'utf8')
-
-    const runtimeDir = join(tempDshHome, 'dsh-runtimes', 'dsh-primary-runtime')
-    const binDir = join(runtimeDir, 'dependencies', 'tool')
-    mkdirSync(binDir, { recursive: true })
-
-    const runtimeMarker = join(runtimeDir, 'runtime-version.txt')
-    writeFileSync(runtimeMarker, 'dsh-primary-runtime-v1', 'utf8')
-
-    const runtimeCmd = join(binDir, 'hello-runtime.cmd')
-    writeFileSync(runtimeCmd, '@echo off\r\necho runtime-exec-ok\r\n', 'utf8')
-
-    const spec = baseSpec(workspace, {
-      mode: 'workspace-write',
-      readIsolation: 'strict',
-    })
-    const envWithDshHome: NodeJS.ProcessEnv = {
-      ...process.env,
-      DSH_HOME: tempDshHome,
-    }
-
-    // 1. Confined pwsh.exe can read files and execute commands inside <DSH_HOME>\dsh-runtimes\dsh-primary-runtime
-    const readAndExec = runConfined(
-      spec,
-      'pwsh.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        [
-          "$ErrorActionPreference = 'Stop'",
-          `$v = (Get-Content -LiteralPath '${runtimeMarker.replace(/'/g, "''")}' -Raw).Trim()`,
-          `$out = (& '${runtimeCmd.replace(/'/g, "''")}') -join ''`,
-          'Write-Output "$v|$($out.Trim())"',
-        ].join('; '),
-      ],
-      { env: envWithDshHome },
-    )
-    expect(readAndExec.stderr).toBe('')
-    expect(readAndExec.status).toBe(0)
-    expect(readAndExec.stdout.trim()).toBe('dsh-primary-runtime-v1|runtime-exec-ok')
-
-    // 2. Confined process CANNOT write into <DSH_HOME>\dsh-runtimes\dsh-primary-runtime
-    const tamperFile = join(runtimeDir, 'tamper.txt')
-    const writeAttempt = runConfined(
-      spec,
-      process.execPath,
-      ['-e', `require('node:fs').writeFileSync(${JSON.stringify(tamperFile)}, 'blocked')`],
-      { env: envWithDshHome },
-    )
-    expect(writeAttempt.status).not.toBe(0)
-    expect(existsSync(tamperFile)).toBe(false)
-
-    // 3. Confined process CANNOT read <DSH_HOME>\.credentials.yaml
-    const secretReadAttempt = runConfined(
-      spec,
-      process.execPath,
-      ['-e', `console.log(require('node:fs').readFileSync(${JSON.stringify(credentialsFile)}, 'utf8'))`],
-      { env: envWithDshHome },
-    )
-    expect(secretReadAttempt.status).not.toBe(0)
-    expect(secretReadAttempt.stdout).not.toContain('top-secret-dsh-credential')
-
-    // 4. Forwarded runtimeReadOnlyPaths (host-resolved via confine()) still allows read/exec when
-    //    child env strips DSH_HOME, while blocking writes and .credentials.yaml
-    const strippedEnv: NodeJS.ProcessEnv = { ...process.env }
-    delete strippedEnv.DSH_HOME
-    delete strippedEnv.DSH_PRIMARY_RUNTIME
-    const forwardedSpec = baseSpec(workspace, {
-      mode: 'workspace-write',
-      readIsolation: 'strict',
-      runtimeReadOnlyPaths: [runtimeDir],
-    })
-    const forwardedExec = runConfined(
-      forwardedSpec,
-      'pwsh.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        [
-          "$ErrorActionPreference = 'Stop'",
-          `$v = (Get-Content -LiteralPath '${runtimeMarker.replace(/'/g, "''")}' -Raw).Trim()`,
-          `$out = (& '${runtimeCmd.replace(/'/g, "''")}') -join ''`,
-          'Write-Output "$v|$($out.Trim())"',
-        ].join('; '),
-      ],
-      { env: strippedEnv },
-    )
-    expect(forwardedExec.stderr).toBe('')
-    expect(forwardedExec.status).toBe(0)
-    expect(forwardedExec.stdout.trim()).toBe('dsh-primary-runtime-v1|runtime-exec-ok')
   })
 })
