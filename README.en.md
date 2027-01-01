@@ -23,7 +23,7 @@ Windows 11 native **Process Security Environment (PSEC)** sandbox plugin for [De
 Add this plugin to your target `dsh` profile:
 
 ```powershell
-dsh plugin --profile <profile-name> add <path-to-dsh-sandbox-windows-psec>
+dsh plugin --profile <profile-name> add github:carbonagi/dsh-sandbox-windows-psec
 ```
 
 Inspect active composition (`id: sandbox` should show `disabled: true`, with `id: sandbox-windows-psec` active):
