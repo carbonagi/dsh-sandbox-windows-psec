@@ -1,13 +1,9 @@
 import { closeSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getNativeAddon } from './native.js'
-import {
-  collectControlBootstrapReadOnlyPaths,
-  isTempRootInsideWorkspace,
-  normalizeWinPath,
-} from './paths.js'
+import { isTempRootInsideWorkspace, normalizeWinPath } from './paths.js'
 import { buildPsecSpecInput, decodeRunnerSpec, type RunnerSpec } from './policy.js'
 
 export const RUNNER_SIGNATURE = 'windows-psec-run'
@@ -142,27 +138,14 @@ async function run(): Promise<number> {
     }
 
     const hasControlPipe = process.env[SUBPROCESS_CONTROL_ENV] === 'pipe'
-    const defaultHostDirs = native.getDefaultHostDirs()
+    const readyDriveRoots = native.getReadyDriveRoots()
     const runnerScript = normalizeWinPath(fileURLToPath(import.meta.url))
-    const effectiveSpec: RunnerSpec = hasControlPipe
-      ? {
-          ...spec,
-          extraReadOnlyPaths: [
-            ...spec.extraReadOnlyPaths,
-            dirname(process.execPath),
-            resolve(dirname(runnerScript), '..'),
-            ...collectControlBootstrapReadOnlyPaths(args, defaultHostDirs),
-          ],
-        }
-      : spec
 
     const psecSpec = buildPsecSpecInput(
-      effectiveSpec,
-      command,
+      spec,
       effectiveTempDir,
       hostCaps,
-      undefined,
-      defaultHostDirs,
+      readyDriveRoots,
     )
     const envOverrides: Record<string, string> = {}
     if (effectiveTempDir !== undefined) {
