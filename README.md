@@ -23,7 +23,7 @@
 将本插件添加到目标 `dsh` profile：
 
 ```powershell
-dsh plugin --profile <profile-name> add <dsh-sandbox-windows-psec 路径>
+dsh plugin --profile <profile-name> add github:carbonagi/dsh-sandbox-windows-psec
 ```
 
 检查当前 profile 生效配置（应可见 `id: sandbox` 为 `disabled: true`，且 `id: sandbox-windows-psec` 已启用）：
